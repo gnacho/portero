@@ -1,0 +1,61 @@
+# portero
+
+Single-page web doorbell for a Hikvision doorbell exposed through Home
+Assistant and go2rtc. One Go binary serves the page, the WebRTC stream and a
+thin authenticated proxy to the Home Assistant REST API.
+
+Built because opening the whole Home Assistant UI to answer the door is
+unnecessary, and publishing HA to the internet is not an option here.
+
+## What it does
+
+- Live video and camera audio over WebRTC (WHEP against go2rtc).
+- Answer, hang up, reject and open the pedestrian door.
+- Call state indicator polled from Home Assistant.
+- Installable PWA shell (no build step, no framework).
+
+No microphone in v1: this doorbell rejects RTSP backchannel, so two-way audio
+needs the ISAPI bridge. The Android app covers that case.
+
+## Configuration
+
+All configuration is environment based. See `deploy/portero.env.example`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LISTEN` | `:8098` | Listen address |
+| `HA_URL` | `http://127.0.0.1:8123` | Home Assistant base URL |
+| `HA_TOKEN` | required | Long-lived access token |
+| `HA_TOKEN_FILE` | | Read the token from a file instead |
+| `GO2RTC_URL` | `http://127.0.0.1:1984` | go2rtc base URL |
+| `STREAM` | `hikvision-doorbell` | go2rtc stream name |
+| `AUTH_USER` / `AUTH_PASS` | | HTTP basic auth, disabled when empty |
+| `ENTITY_CAMERA` | `camera.192_168_1_114` | Camera entity |
+| `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | Call state sensor |
+| `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | Door relay switch |
+| `ENTITY_BUTTON_ANSWER` | `button.videoportero_answer_call` | Answer button |
+| `ENTITY_BUTTON_HANGUP` | `button.videoportero_hangup_call` | Hangup button |
+| `ENTITY_BUTTON_REJECT` | `button.videoportero_reject_call` | Reject button |
+
+The door relay is pulsed: on for 700 ms, then off.
+
+## Run
+
+```sh
+make build
+HA_TOKEN=... LISTEN=:8098 ./portero
+```
+
+Open `http://<host>:8098/`. The browser must reach port 8555/UDP of the go2rtc
+host for WebRTC, which is why this is meant for LAN or WireGuard access, not
+for public exposure.
+
+## Deploy
+
+`deploy/portero.service` is a hardened systemd unit. Copy the binary to
+`/usr/local/bin/portero`, the env file to `/etc/portero/portero.env` (mode
+0640) and the unit to `/etc/systemd/system/`.
+
+## License
+
+TBD.
