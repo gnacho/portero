@@ -21,15 +21,8 @@ updated: "2026-11-15"
 
 ### Pending
 
-- [ ] Choose and check a free subdomain for the backend
-- [ ] Back up `frpc.toml` on CT 201 and the NPM host list
-- [ ] Create the DNS A record pointing at the npm2 public IP
-- [ ] Add one frpc http proxy: domain -> 192.168.1.226:8098
-- [ ] Create the NPM proxy host with a Let's Encrypt certificate
-- [ ] Add the MSE/WebSocket media proxy to the backend
-- [ ] Verify page, health and MSE video from mobile data
-- [ ] Verify the other home tunnels still answer 200
-- [ ] Document the domain and chain in the repo README
+- [ ] Verify page and HLS video from the phone with mobile data only
+- [ ] Start phase 2: call events and per-device tokens
 
 ### In Progress
 
@@ -38,6 +31,12 @@ updated: "2026-11-15"
 ### Completed
 
 - [x] Plan and phase documents created (2026-11-15)
+- [x] Subdomain `portero.cloudless.club` created, pointed at the cloudless edge
+- [x] `frpc-portero.service` on the LAN proxy host (own unit, other tunnels untouched)
+- [x] Caddy site block on the edge with a Let's Encrypt certificate
+- [x] `/go2rtc/*` media proxy in the backend, HLS verified end to end
+- [x] Other public tunnels answer 200 after the change
+- [x] Chain documented in the repository README
 
 ### Blocked
 

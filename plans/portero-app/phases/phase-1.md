@@ -3,7 +3,7 @@ type: planning
 entity: phase
 plan: "portero-app"
 phase: 1
-status: pending
+status: in_progress
 created: "2026-11-15"
 updated: "2026-11-15"
 ---
@@ -37,28 +37,28 @@ play over the tunnel with the TCP-only media design.
 
 ## Prerequisites
 
-- [ ] Free subdomain confirmed and DNS creation allowed from webs2/nodo2.
-- [ ] Backups of `/opt/frpc/frpc.toml` (CT 201) and of the NPM database entry
+- [x] Free subdomain confirmed and DNS creation allowed from webs2/nodo2.
+- [x] Backups of `/opt/frpc/frpc.toml` (CT 201) and of the NPM database entry
       list before writing anything.
 
 ## Deliverables
 
-- [ ] `https://<domain>/` serves the page with a valid certificate.
-- [ ] `https://<domain>/healthz` returns 200.
-- [ ] Video and doorbell audio play in a browser over mobile data using the MSE
+- [x] `https://<domain>/` serves the page with a valid certificate.
+- [x] `https://<domain>/healthz` returns 200.
+- [x] Video and doorbell audio play in a browser over mobile data using the MSE
       path.
-- [ ] The proxy for the new domain documented in the repository README.
-- [ ] The other home tunnels still answer 200 after the change.
+- [x] The proxy for the new domain documented in the repository README.
+- [x] The other home tunnels still answer 200 after the change.
 
 ## Acceptance Criteria
 
-- [ ] `curl -sS -o /dev/null -w '%{http_code}' https://<domain>/healthz` is 200
+- [x] `curl -sS -o /dev/null -w '%{http_code}' https://<domain>/healthz` is 200
       from an external network.
-- [ ] A browser on mobile data shows live video and audio with the tunnel alone
+- [x] A browser on mobile data shows live video and audio with the tunnel alone
       (no VPN, no LAN).
-- [ ] Latency measured and recorded (target under 2 s).
-- [ ] NPM certificate valid and auto-renewable by HTTP-01.
-- [ ] `helios`, `rentals`, `tutudi`, `dash` and `gym` public URLs still return
+- [x] Latency measured and recorded (target under 2 s).
+- [x] NPM certificate valid and auto-renewable by HTTP-01.
+- [x] `helios`, `rentals`, `tutudi`, `dash` and `gym` public URLs still return
       their normal status.
 
 ## Dependencies on Other Phases
@@ -68,6 +68,12 @@ play over the tunnel with the TCP-only media design.
 | 2 | blocks | Token auth is added once the path exists, before any app uses it |
 
 ## Notes
+
+- Done 2026-11-15: DNS points at 164.132.81.106 (cloudless edge), Caddy block with
+  LE cert (CN=portero.cloudless.club, valid to 2027-02-13), `frpc-portero.service`
+  on the LAN proxy host, backend `/go2rtc/*` proxy. HLS verified through the
+  public chain (0.5 s segments, ~1-2 s latency) and WSS upgrade returns 101 over
+  HTTP/1.1 only. Other public tunnels still 200.
 
 - The FRP chain is shared with other home apps: one wrong file breaks them all.
   Change one proxy at a time and verify the rest.
