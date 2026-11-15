@@ -100,6 +100,7 @@ type app struct {
 	client *http.Client
 	whep   *httputil.ReverseProxy
 	snap   *httputil.ReverseProxy
+	media  *httputil.ReverseProxy
 }
 
 func newApp(cfg config, log *slog.Logger) (*app, error) {
@@ -139,6 +140,25 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
+	mediaTarget, err := url.Parse(cfg.go2rtcURL)
+	if err != nil {
+		return nil, err
+	}
+	a.media = &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL.Scheme = mediaTarget.Scheme
+			r.Out.URL.Host = mediaTarget.Host
+			r.Out.URL.Path = strings.TrimPrefix(r.In.URL.Path, "/go2rtc")
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			r.Out.Host = mediaTarget.Host
+		},
+		Transport: transport,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Error("media proxy", "err", err)
+			http.Error(w, "media unavailable", http.StatusBadGateway)
+		},
+	}
+
 	a.snap = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme = snapTarget.Scheme
@@ -170,6 +190,8 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("POST /api/action", a.handleAction)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.Handle("GET /api/snapshot.jpg", a.snap)
+	mux.Handle("GET /go2rtc/", a.media)
+	mux.Handle("POST /go2rtc/", a.media)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			page, err := fs.ReadFile(web, "index.html")

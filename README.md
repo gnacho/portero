@@ -52,6 +52,27 @@ Open `http://<host>:8098/`. The browser must reach port 8555/UDP of the go2rtc
 host for WebRTC, which is why this is meant for LAN or WireGuard access, not
 for public exposure.
 
+## Public exposure (FRP)
+
+The backend is published through the home FRP chain, without opening ports on
+the router:
+
+```
+Internet -> portero.cloudless.club (164.132.81.106)
+  -> Caddy on the cloudless edge (TLS, Let's Encrypt)
+  -> 127.0.0.1:8280 (frps)
+  -> frpc-portero.service on the LAN proxy host
+  -> 192.168.1.226:8098
+```
+
+`/go2rtc/*` is proxied to go2rtc, so HLS (`/go2rtc/api/stream.m3u8?src=...`)
+works from the internet. Two gotchas found in production:
+
+- WebSocket upgrades only work over HTTP/1.1 on this chain. HTTP/2 clients
+  (curl, OkHttp by default) must force HTTP/1.1 or the upgrade returns 400.
+- frpc runs as its own unit (`frpc-portero`) so the other home tunnels are never
+  restarted when this proxy changes.
+
 ## Deploy
 
 `deploy/portero.service` is a hardened systemd unit. Copy the binary to
