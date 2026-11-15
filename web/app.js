@@ -1,0 +1,349 @@
+const $ = (id) => document.getElementById(id);
+
+const video = $("video");
+const statusEl = $("status");
+const statusText = $("statusText");
+const ringing = $("ringing");
+const note = $("note");
+const soundBtn = $("sound");
+const fullBtn = $("fullscreen");
+const openBtn = $("openBtn");
+const openLabel = $("openLabel");
+const meta = $("meta");
+const player = $("player");
+const resumeBtn = $("resume");
+
+let pc = null;
+let paused = false;
+let prevCall = null;
+let ringCooldown = 0;
+let audioCtx = null;
+let ringTimer = null;
+let retry = 0;
+let retryTimer = null;
+let lastState = null;
+let armed = false;
+let armedTimer = null;
+
+const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
+
+function ensureAudio() {
+  if (!audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    audioCtx = new Ctx();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function beep() {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = "sine";
+  osc.frequency.value = 880;
+  osc.connect(gain).connect(ctx.destination);
+  const now = ctx.currentTime;
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.35, now + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+  osc.start(now);
+  osc.stop(now + 0.6);
+}
+
+function startRing() {
+  player.dataset.ring = "on";
+  if (ringTimer) return;
+  beep();
+  ringTimer = setInterval(beep, 900);
+}
+
+function stopRing() {
+  player.dataset.ring = "off";
+  if (ringTimer) {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+}
+
+function setStatus(text, tone) {
+  statusText.textContent = text;
+  statusEl.dataset.tone = tone;
+}
+
+function showNote(text) {
+  if (!text) {
+    note.hidden = true;
+    note.textContent = "";
+    return;
+  }
+  note.hidden = false;
+  note.textContent = text;
+}
+
+function waitIce(conn, timeout = 2500) {
+  return new Promise((resolve) => {
+    if (conn.iceGatheringState === "complete") return resolve();
+    const done = () => {
+      conn.removeEventListener("icegatheringstatechange", check);
+      resolve();
+    };
+    const check = () => {
+      if (conn.iceGatheringState === "complete") done();
+    };
+    conn.addEventListener("icegatheringstatechange", check);
+    setTimeout(done, timeout);
+  });
+}
+
+async function connect() {
+  clearTimeout(retryTimer);
+  paused = false;
+  resumeBtn.hidden = true;
+  video.poster = "";
+  if (pc) {
+    pc.close();
+    pc = null;
+  }
+  video.srcObject = null;
+  setStatus("Conectando", "idle");
+  showNote("Conectando al videoportero");
+
+  try {
+    pc = new RTCPeerConnection({ iceServers: [] });
+    pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
+
+    pc.ontrack = (event) => {
+      video.srcObject = event.streams[0];
+      video.play().catch(() => showNote("Pulsa el vídeo para iniciar la reproducción"));
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!pc) return;
+      if (pc.connectionState === "connected") {
+        retry = 0;
+        setStatus("En vivo", "live");
+        showNote(video.muted ? "Vídeo en vivo. Pulsa el altavoz para oír." : "");
+      } else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
+        scheduleRetry();
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitIce(pc);
+
+    const res = await fetch("/api/webrtc", {
+      method: "POST",
+      headers: { "Content-Type": "application/sdp" },
+      body: pc.localDescription.sdp,
+    });
+    if (!res.ok) throw new Error("stream " + res.status);
+    const answer = await res.text();
+    await pc.setRemoteDescription({ type: "answer", sdp: answer });
+  } catch (err) {
+    console.error(err);
+    scheduleRetry(err);
+  }
+}
+
+function stopStream(reason) {
+  paused = true;
+  clearTimeout(retryTimer);
+  retry = 0;
+  if (pc) {
+    pc.close();
+    pc = null;
+  }
+  video.srcObject = null;
+  video.poster = "/api/snapshot.jpg?ts=" + Date.now();
+  resumeBtn.hidden = false;
+  setStatus("En pausa", "idle");
+  showNote(reason || "Vídeo cerrado");
+}
+
+function scheduleRetry(err) {
+  if (paused) return;
+  if (pc) {
+    pc.close();
+    pc = null;
+  }
+  setStatus("Sin vídeo", "down");
+  showNote(err ? "No se pudo abrir el vídeo. Reintentando…" : "Conexión perdida. Reintentando…");
+  const delay = [1000, 2000, 5000, 10000][Math.min(retry, 3)];
+  retry += 1;
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connect, delay);
+}
+
+async function refreshState() {
+  try {
+    const res = await fetch("/api/state", { cache: "no-store" });
+    if (!res.ok) throw new Error("state " + res.status);
+    const data = await res.json();
+    lastState = data;
+    const call = (data.call || "").toLowerCase();
+    const isRing = !IDLE_STATES.has(call);
+    const wasActive = prevCall !== null && !IDLE_STATES.has(prevCall);
+    ringing.hidden = !isRing;
+    if (isRing) {
+      setStatus("Llamada", "ring");
+      if (!document.hidden) startRing();
+      if (paused && Date.now() > ringCooldown) connect();
+      if (video.muted) showNote("Llamada entrante. Pulsa el altavoz para oír.");
+    } else if (wasActive && paused === false) {
+      stopRing();
+      stopStream("Llamada terminada");
+    } else if (data.online) {
+      stopRing();
+      setStatus(video.srcObject ? "En vivo" : "Conectando", video.srcObject ? "live" : "idle");
+    } else {
+      setStatus("HA sin respuesta", "down");
+    }
+    prevCall = call;
+    const stamp = new Date(data.updated_at || Date.now());
+    meta.textContent = `Portero · ${data.online ? "HA ok" : "HA error"} · ${stamp.toLocaleTimeString("es-ES")}`;
+    if (openBtn.dataset.pending === "1") {
+      openBtn.dataset.pending = "0";
+      openBtn.disabled = false;
+    }
+  } catch (err) {
+    setStatus("HA sin respuesta", "down");
+    meta.textContent = "Portero · sin conexión con Home Assistant";
+  }
+}
+
+async function act(action, button) {
+  button.disabled = true;
+  try {
+    const res = await fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || res.status);
+    }
+    showNote(messageFor(action));
+    if (action === "hangup") {
+      ringCooldown = Date.now() + 8000;
+      stopRing();
+      stopStream("Has colgado. Vídeo cerrado.");
+    }
+  } catch (err) {
+    console.error(err);
+    showNote("No se pudo ejecutar: " + err.message);
+  } finally {
+    setTimeout(() => {
+      button.disabled = false;
+    }, 400);
+  }
+}
+
+function messageFor(action) {
+  switch (action) {
+    case "answer": return "Llamada contestada";
+    case "hangup": return "Llamada colgada";
+    case "reject": return "Llamada rechazada";
+    case "open": return "Puerta abierta";
+    default: return "Hecho";
+  }
+}
+
+function armOpen() {
+  if (armed) {
+    clearTimeout(armedTimer);
+    armed = false;
+    openBtn.dataset.armed = "false";
+    openLabel.textContent = "Abrir";
+    act("open", openBtn);
+    return;
+  }
+  armed = true;
+  openBtn.dataset.armed = "true";
+  openLabel.textContent = "Confirmar";
+  showNote("Pulsa otra vez para abrir la puerta");
+  armedTimer = setTimeout(() => {
+    armed = false;
+    openBtn.dataset.armed = "false";
+    openLabel.textContent = "Abrir";
+    showNote("");
+  }, 3000);
+}
+
+document.querySelectorAll("[data-action]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const action = button.dataset.action;
+    if (action === "open") {
+      armOpen();
+      return;
+    }
+    act(action, button);
+  });
+});
+
+soundBtn.addEventListener("click", async () => {
+  video.muted = !video.muted;
+  soundBtn.setAttribute("aria-pressed", String(!video.muted));
+  if (!video.muted) {
+    try {
+      await video.play();
+      showNote("");
+    } catch {
+      showNote("El navegador bloqueó el audio. Toca el vídeo y vuelve a intentarlo.");
+    }
+  }
+});
+
+fullBtn.addEventListener("click", async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await player.requestFullscreen();
+  } catch (err) {
+    console.error(err);
+  }
+});
+
+video.addEventListener("click", () => {
+  if (video.paused) video.play().catch(() => {});
+});
+
+resumeBtn.addEventListener("click", () => {
+  connect();
+});
+
+$("reconnect").addEventListener("click", () => {
+  retry = 0;
+  connect();
+});
+
+document.addEventListener("pointerdown", () => ensureAudio(), { once: true });
+
+document.addEventListener("keydown", (event) => {
+  if (event.target.tagName === "INPUT") return;
+  const map = { a: "answer", h: "hangup", r: "reject", o: "open" };
+  const action = map[event.key.toLowerCase()];
+  if (!action) return;
+  if (action === "open") {
+    armOpen();
+    return;
+  }
+  const button = document.querySelector(`[data-action="${action}"]`);
+  if (button) act(action, button);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !paused && (!pc || pc.connectionState !== "connected")) connect();
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
+connect();
+refreshState();
+setInterval(refreshState, 2000);

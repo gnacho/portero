@@ -1,0 +1,13 @@
+LISTEN=:8098
+HA_URL=http://192.168.1.244:8123
+HA_TOKEN=
+GO2RTC_URL=http://192.168.1.244:1984
+STREAM=hikvision-doorbell
+AUTH_USER=nacho
+AUTH_PASS=
+ENTITY_CAMERA=camera.192_168_1_114
+ENTITY_CALL_STATE=sensor.videoportero_call_state_2
+ENTITY_RELAY=switch.videoportero_door_1_relay
+ENTITY_BUTTON_ANSWER=button.videoportero_answer_call
+ENTITY_BUTTON_HANGUP=button.videoportero_hangup_call
+ENTITY_BUTTON_REJECT=button.videoportero_reject_call

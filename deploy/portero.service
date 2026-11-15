@@ -1,0 +1,32 @@
+[Unit]
+Description=Portero web doorbell
+Documentation=https://github.com/gnacho/portero
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=portero
+Group=portero
+EnvironmentFile=/etc/portero/portero.conf
+ExecStart=/usr/local/bin/portero
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
