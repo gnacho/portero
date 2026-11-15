@@ -1,0 +1,430 @@
+// Command portero serves a single-page web doorbell on top of Home Assistant
+// and go2rtc. It proxies the WebRTC stream and the Home Assistant REST API so
+// the browser never sees the long-lived token and no CORS setup is needed.
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+//go:embed web
+var embeddedWeb embed.FS
+
+var version = "dev"
+
+type config struct {
+	listen     string
+	haURL      string
+	haToken    string
+	go2rtcURL  string
+	stream     string
+	authUser   string
+	authPass   string
+	camera     string
+	callState  string
+	relay      string
+	btnAnswer  string
+	btnHangup  string
+	btnReject  string
+	openPulse  time.Duration
+	pollTimout time.Duration
+}
+
+func env(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func loadConfig() (config, error) {
+	c := config{
+		listen:     env("LISTEN", ":8098"),
+		haURL:      strings.TrimRight(env("HA_URL", "http://127.0.0.1:8123"), "/"),
+		haToken:    os.Getenv("HA_TOKEN"),
+		go2rtcURL:  strings.TrimRight(env("GO2RTC_URL", "http://127.0.0.1:1984"), "/"),
+		stream:     env("STREAM", "hikvision-doorbell"),
+		authUser:   os.Getenv("AUTH_USER"),
+		authPass:   os.Getenv("AUTH_PASS"),
+		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
+		callState:  env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
+		relay:      env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
+		btnAnswer:  env("ENTITY_BUTTON_ANSWER", "button.videoportero_answer_call"),
+		btnHangup:  env("ENTITY_BUTTON_HANGUP", "button.videoportero_hangup_call"),
+		btnReject:  env("ENTITY_BUTTON_REJECT", "button.videoportero_reject_call"),
+		openPulse:  700 * time.Millisecond,
+		pollTimout: 8 * time.Second,
+	}
+	if c.haToken == "" {
+		if path := os.Getenv("HA_TOKEN_FILE"); path != "" {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return c, fmt.Errorf("read HA_TOKEN_FILE: %w", err)
+			}
+			c.haToken = strings.TrimSpace(string(raw))
+		}
+	}
+	if c.haToken == "" {
+		return c, errors.New("HA_TOKEN or HA_TOKEN_FILE is required")
+	}
+	if _, err := url.Parse(c.haURL); err != nil {
+		return c, fmt.Errorf("bad HA_URL: %w", err)
+	}
+	if _, err := url.Parse(c.go2rtcURL); err != nil {
+		return c, fmt.Errorf("bad GO2RTC_URL: %w", err)
+	}
+	return c, nil
+}
+
+type app struct {
+	cfg    config
+	log    *slog.Logger
+	client *http.Client
+	whep   *httputil.ReverseProxy
+	snap   *httputil.ReverseProxy
+}
+
+func newApp(cfg config, log *slog.Logger) (*app, error) {
+	transport := &http.Transport{
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+	a := &app{
+		cfg:    cfg,
+		log:    log,
+		client: &http.Client{Timeout: 10 * time.Second, Transport: transport},
+	}
+
+	whepTarget, err := url.Parse(cfg.go2rtcURL + "/api/webrtc")
+	if err != nil {
+		return nil, err
+	}
+	a.whep = &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL.Scheme = whepTarget.Scheme
+			r.Out.URL.Host = whepTarget.Host
+			r.Out.URL.Path = whepTarget.Path
+			r.Out.URL.RawQuery = url.Values{"src": {cfg.stream}}.Encode()
+			r.Out.Host = whepTarget.Host
+			r.Out.Header.Del("Authorization")
+		},
+		Transport:     transport,
+		FlushInterval: 100 * time.Millisecond,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Error("whep proxy", "err", err)
+			http.Error(w, "stream unavailable", http.StatusBadGateway)
+		},
+	}
+
+	snapTarget, err := url.Parse(cfg.go2rtcURL + "/api/frame.jpeg")
+	if err != nil {
+		return nil, err
+	}
+	a.snap = &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.Out.URL.Scheme = snapTarget.Scheme
+			r.Out.URL.Host = snapTarget.Host
+			r.Out.URL.Path = snapTarget.Path
+			r.Out.URL.RawQuery = url.Values{"src": {cfg.stream}}.Encode()
+			r.Out.Host = snapTarget.Host
+		},
+		Transport: transport,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, "snapshot unavailable", http.StatusBadGateway)
+		},
+	}
+	return a, nil
+}
+
+func (a *app) handler() http.Handler {
+	web, err := fs.Sub(embeddedWeb, "web")
+	if err != nil {
+		panic(err)
+	}
+	static := http.FileServer(http.FS(web))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("GET /api/state", a.handleState)
+	mux.HandleFunc("POST /api/action", a.handleAction)
+	mux.Handle("POST /api/webrtc", a.whep)
+	mux.Handle("GET /api/snapshot.jpg", a.snap)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			page, err := fs.ReadFile(web, "index.html")
+			if err != nil {
+				http.Error(w, "missing index", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = w.Write(page)
+			return
+		}
+		static.ServeHTTP(w, r)
+	})
+
+	return a.withAuth(mux)
+}
+
+func (a *app) withAuth(next http.Handler) http.Handler {
+	if a.cfg.authPass == "" {
+		a.log.Warn("AUTH_PASS is empty, serving without authentication")
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		user, pass, ok := r.BasicAuth()
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(a.cfg.authUser)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.authPass)) == 1
+		if !ok || !userOK || !passOK {
+			w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+type haState struct {
+	EntityID   string          `json:"entity_id"`
+	State      string          `json:"state"`
+	Attributes json.RawMessage `json:"attributes"`
+}
+
+func (a *app) haGet(ctx context.Context, entity string) (haState, error) {
+	var out haState
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.haURL+"/api/states/"+url.PathEscape(entity), nil)
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.haToken)
+	req.Header.Set("Accept", "application/json")
+	res, err := a.client.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("ha %s: %s", entity, res.Status)
+	}
+	err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&out)
+	return out, err
+}
+
+type stateResponse struct {
+	Call      string    `json:"call"`
+	Camera    string    `json:"camera"`
+	Relay     string    `json:"relay"`
+	Online    bool      `json:"online"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Errors    []string  `json:"errors,omitempty"`
+}
+
+func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var (
+		wg                  sync.WaitGroup
+		call, camera, relay haState
+		errs                = make([]string, 0, 3)
+		mu                  sync.Mutex
+	)
+	fetch := func(entity string, dst *haState) {
+		defer wg.Done()
+		st, err := a.haGet(ctx, entity)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			errs = append(errs, err.Error())
+			dst.State = "unknown"
+			return
+		}
+		*dst = st
+	}
+	wg.Add(3)
+	go fetch(a.cfg.callState, &call)
+	go fetch(a.cfg.camera, &camera)
+	go fetch(a.cfg.relay, &relay)
+	wg.Wait()
+
+	out := stateResponse{
+		Call:      call.State,
+		Camera:    camera.State,
+		Relay:     relay.State,
+		Online:    len(errs) < 3,
+		UpdatedAt: time.Now().UTC(),
+		Errors:    errs,
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type actionRequest struct {
+	Action string `json:"action"`
+}
+
+func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
+	var body actionRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
+		return
+	}
+	switch body.Action {
+	case "answer":
+		if err := a.press(r.Context(), a.cfg.btnAnswer); err != nil {
+			a.fail(w, err)
+			return
+		}
+	case "hangup":
+		if err := a.press(r.Context(), a.cfg.btnHangup); err != nil {
+			a.fail(w, err)
+			return
+		}
+	case "reject":
+		if err := a.press(r.Context(), a.cfg.btnReject); err != nil {
+			a.fail(w, err)
+			return
+		}
+	case "open":
+		if err := a.openDoor(r.Context()); err != nil {
+			a.fail(w, err)
+			return
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"result": "ok"})
+}
+
+func (a *app) fail(w http.ResponseWriter, err error) {
+	a.log.Error("action", "err", err)
+	writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+}
+
+func (a *app) press(ctx context.Context, entity string) error {
+	return a.callService(ctx, "button", "press", entity, nil)
+}
+
+func (a *app) openDoor(ctx context.Context) error {
+	if err := a.callService(ctx, "switch", "turn_on", a.cfg.relay, nil); err != nil {
+		return err
+	}
+	time.AfterFunc(a.cfg.openPulse, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err != nil {
+			a.log.Error("relay pulse", "err", err)
+		}
+	})
+	return nil
+}
+
+func (a *app) callService(ctx context.Context, domain, service, entity string, extra map[string]any) error {
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
+	defer cancel()
+	payload := map[string]any{"entity_id": entity}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/api/services/%s/%s", a.cfg.haURL, domain, service)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(raw)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.haToken)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return fmt.Errorf("ha %s.%s: %s %s", domain, service, res.Status, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func main() {
+	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Error("config", "err", err)
+		os.Exit(1)
+	}
+	a, err := newApp(cfg, log)
+	if err != nil {
+		log.Error("init", "err", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.listen,
+		Handler:           a.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Info("listening", "addr", cfg.listen, "stream", cfg.stream, "version", version)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("server", "err", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Error("shutdown", "err", err)
+	}
+}
