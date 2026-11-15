@@ -143,3 +143,25 @@ func TestNormaliseCall(t *testing.T) {
 		}
 	}
 }
+
+func TestHubSendsCurrentStateToLateSubscriber(t *testing.T) {
+	fetch := func(context.Context) stateResponse {
+		return stateResponse{Call: "ringing", Online: true}
+	}
+	hub := newStateHub(fetch, 5*time.Millisecond)
+	first, cancelFirst := hub.subscribe()
+	defer cancelFirst()
+	<-first
+
+	second, cancelSecond := hub.subscribe()
+	defer cancelSecond()
+
+	select {
+	case state := <-second:
+		if state.Call != "ringing" {
+			t.Fatalf("late subscriber got %q, want ringing", state.Call)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late subscriber got no initial state")
+	}
+}

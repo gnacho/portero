@@ -14,7 +14,7 @@ type stateHub struct {
 	interval time.Duration
 
 	mu      sync.Mutex
-	subs    map[chan stateResponse]struct{}
+	subs    map[chan stateResponse]bool
 	last    *stateResponse
 	running bool
 }
@@ -23,7 +23,7 @@ func newStateHub(fetch func(context.Context) stateResponse, interval time.Durati
 	return &stateHub{
 		fetch:    fetch,
 		interval: interval,
-		subs:     make(map[chan stateResponse]struct{}),
+		subs:     make(map[chan stateResponse]bool),
 	}
 }
 
@@ -33,10 +33,7 @@ func (h *stateHub) subscribe() (<-chan stateResponse, func()) {
 	ch := make(chan stateResponse, 4)
 
 	h.mu.Lock()
-	h.subs[ch] = struct{}{}
-	if h.last != nil {
-		ch <- *h.last
-	}
+	h.subs[ch] = false
 	start := !h.running
 	h.running = true
 	h.mu.Unlock()
@@ -73,11 +70,17 @@ func (h *stateHub) run() {
 			h.last.Online != state.Online
 		if changed {
 			h.last = &state
-			for ch := range h.subs {
-				select {
-				case ch <- state:
-				default:
-				}
+		}
+		// Every subscriber gets the current state at least once; after that,
+		// only changes are sent.
+		for ch, sent := range h.subs {
+			if !changed && sent {
+				continue
+			}
+			select {
+			case ch <- state:
+				h.subs[ch] = true
+			default:
 			}
 		}
 		h.mu.Unlock()
