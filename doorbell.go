@@ -16,23 +16,29 @@ import (
 // The Home Assistant add-on does not publish the ringing event for this unit,
 // but the device reports the call in callStatus within the same second.
 type doorbellClient struct {
-	baseURL string
-	client  *http.Client
+	baseURL  string
+	username string
+	password string
 }
 
 func newDoorbellClient(baseURL, username, password string) *doorbellClient {
-	transport := &digest.Transport{
-		Username: username,
-		Password: password,
-		// The device hands out a digest nonce per connection and rejects a
-		// reused connection with a stale one, so keep-alive is disabled here.
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-		},
-	}
 	return &doorbellClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		client:  &http.Client{Timeout: 5 * time.Second, Transport: transport},
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		username: username,
+		password: password,
+	}
+}
+
+// newClient builds a one-shot digest client. The device rejects a nonce reused
+// across requests, so every poll negotiates its own challenge.
+func (d *doorbellClient) newClient() *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &digest.Transport{
+			Username:  d.username,
+			Password:  d.password,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		},
 	}
 }
 
@@ -49,7 +55,7 @@ func (d *doorbellClient) callStatus(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	res, err := d.client.Do(req)
+	res, err := d.newClient().Do(req)
 	if err != nil {
 		return "", err
 	}
