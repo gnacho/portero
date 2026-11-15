@@ -19,7 +19,7 @@ needs the ISAPI bridge. The Android app covers that case.
 
 ## Configuration
 
-All configuration is environment based. See `deploy/portero.env.example`.
+All configuration is environment based. See `deploy/portero.conf.example`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -53,7 +53,7 @@ for public exposure.
 ## Deploy
 
 `deploy/portero.service` is a hardened systemd unit. Copy the binary to
-`/usr/local/bin/portero`, the env file to `/etc/portero/portero.env` (mode
+`/usr/local/bin/portero`, the env file to `/etc/portero/portero.conf` (mode
 0640) and the unit to `/etc/systemd/system/`.
 
 ## License
