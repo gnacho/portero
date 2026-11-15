@@ -9,11 +9,11 @@ updated: "2026-11-15"
 
 > Tracking [portero-app](plan.md)
 
-## Active Phase: 1 - Exposición pública por FRP con TLS y WSS
+## Active Phase: 3 - Puente de audio ISAPI
 
 ### Phase Context
 
-- **Scope**: [Phase 1](phases/phase-1.md)
+- **Scope**: [Phase 3](phases/phase-3.md)
 - **Implementation**: Not authored yet
 - **Latest Handover**: None
 - **Relevant Docs**: `README.md` of `gnacho/portero`, FRP section in the house memory
@@ -21,8 +21,9 @@ updated: "2026-11-15"
 
 ### Pending
 
-- [ ] Verify page and HLS video from the phone with mobile data only
-- [ ] Start phase 2: call events and per-device tokens
+- [ ] Confirm a real button press arrives as `ringing` over SSE
+- [ ] Verify HLS video from the phone with mobile data only
+- [ ] Close phase 2 and start phase 3 (ISAPI audio bridge)
 
 ### In Progress
 
@@ -37,6 +38,7 @@ updated: "2026-11-15"
 - [x] `/go2rtc/*` media proxy in the backend, HLS verified end to end
 - [x] Other public tunnels answer 200 after the change
 - [x] Chain documented in the repository README
+- [x] Phase 2 code: bearer tokens and SSE events (PR #5)
 
 ### Blocked
 

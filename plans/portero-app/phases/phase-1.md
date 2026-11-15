@@ -3,7 +3,7 @@ type: planning
 entity: phase
 plan: "portero-app"
 phase: 1
-status: in_progress
+status: completed
 created: "2026-11-15"
 updated: "2026-11-15"
 ---
