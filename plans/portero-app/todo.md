@@ -9,11 +9,11 @@ updated: "2026-11-15"
 
 > Tracking [portero-app](plan.md)
 
-## Active Phase: 3 - Puente de audio ISAPI
+## Active Phase: 4 - App Android con pantalla de llamada
 
 ### Phase Context
 
-- **Scope**: [Phase 3](phases/phase-3.md)
+- **Scope**: [Phase 4](phases/phase-4.md)
 - **Implementation**: Not authored yet
 - **Latest Handover**: None
 - **Relevant Docs**: `README.md` of `gnacho/portero`, FRP section in the house memory
@@ -21,9 +21,10 @@ updated: "2026-11-15"
 
 ### Pending
 
-- [ ] Confirm a real button press arrives as `ringing` over SSE
-- [ ] Verify HLS video from the phone with mobile data only
-- [ ] Close phase 2 and start phase 3 (ISAPI audio bridge)
+- [ ] Scaffold `gnacho/portero-android` (Kotlin + Compose)
+- [ ] Foreground service with SSE connection and full-screen call notification
+- [ ] Call screen with HLS video and the four actions
+- [ ] Microphone upload to `/api/talk`
 
 ### In Progress
 
@@ -39,6 +40,8 @@ updated: "2026-11-15"
 - [x] Other public tunnels answer 200 after the change
 - [x] Chain documented in the repository README
 - [x] Phase 2 code: bearer tokens and SSE events (PR #5)
+- [x] Phase 2 accepted: ring detected in under 1 s over SSE (device and event timestamps)
+- [x] Phase 3: ISAPI audio bridge and `/api/talk`, verified end to end from the public URL
 
 ### Blocked
 
