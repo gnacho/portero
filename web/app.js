@@ -17,6 +17,8 @@ let pc = null;
 let paused = false;
 let prevCall = null;
 let ringCooldown = 0;
+let audioCtx = null;
+let ringTimer = null;
 let retry = 0;
 let retryTimer = null;
 let lastState = null;
@@ -24,6 +26,47 @@ let armed = false;
 let armedTimer = null;
 
 const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
+
+function ensureAudio() {
+  if (!audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    audioCtx = new Ctx();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function beep() {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = "sine";
+  osc.frequency.value = 880;
+  osc.connect(gain).connect(ctx.destination);
+  const now = ctx.currentTime;
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.35, now + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+  osc.start(now);
+  osc.stop(now + 0.6);
+}
+
+function startRing() {
+  player.dataset.ring = "on";
+  if (ringTimer) return;
+  beep();
+  ringTimer = setInterval(beep, 900);
+}
+
+function stopRing() {
+  player.dataset.ring = "off";
+  if (ringTimer) {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+}
 
 function setStatus(text, tone) {
   statusText.textContent = text;
@@ -148,11 +191,14 @@ async function refreshState() {
     ringing.hidden = !isRing;
     if (isRing) {
       setStatus("Llamada", "ring");
+      if (!document.hidden) startRing();
       if (paused && Date.now() > ringCooldown) connect();
       if (video.muted) showNote("Llamada entrante. Pulsa el altavoz para oír.");
     } else if (wasActive && paused === false) {
+      stopRing();
       stopStream("Llamada terminada");
     } else if (data.online) {
+      stopRing();
       setStatus(video.srcObject ? "En vivo" : "Conectando", video.srcObject ? "live" : "idle");
     } else {
       setStatus("HA sin respuesta", "down");
@@ -185,6 +231,7 @@ async function act(action, button) {
     showNote(messageFor(action));
     if (action === "hangup") {
       ringCooldown = Date.now() + 8000;
+      stopRing();
       stopStream("Has colgado. Vídeo cerrado.");
     }
   } catch (err) {
@@ -273,6 +320,8 @@ $("reconnect").addEventListener("click", () => {
   retry = 0;
   connect();
 });
+
+document.addEventListener("pointerdown", () => ensureAudio(), { once: true });
 
 document.addEventListener("keydown", (event) => {
   if (event.target.tagName === "INPUT") return;
