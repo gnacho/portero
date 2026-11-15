@@ -1,0 +1,169 @@
+package main
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestAuthorized(t *testing.T) {
+	a := &app{cfg: config{authUser: "nacho", authPass: "secret", tokens: []string{"tok-a", "tok-b"}}}
+
+	cases := []struct {
+		name   string
+		header string
+		user   string
+		pass   string
+		want   bool
+	}{
+		{name: "basic ok", user: "nacho", pass: "secret", want: true},
+		{name: "basic wrong password", user: "nacho", pass: "nope", want: false},
+		{name: "basic wrong user", user: "otro", pass: "secret", want: false},
+		{name: "bearer ok", header: "Bearer tok-a", want: true},
+		{name: "bearer second token", header: "Bearer tok-b", want: true},
+		{name: "bearer unknown", header: "Bearer tok-c", want: false},
+		{name: "bearer empty", header: "Bearer ", want: false},
+		{name: "no credentials", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+			if tc.header != "" {
+				r.Header.Set("Authorization", tc.header)
+			}
+			if tc.user != "" {
+				r.SetBasicAuth(tc.user, tc.pass)
+			}
+			if got := a.authorized(r); got != tc.want {
+				t.Fatalf("authorized() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAuthorizedWithoutDeviceTokensRejectsBearer(t *testing.T) {
+	a := &app{cfg: config{authUser: "nacho", authPass: "secret"}}
+	r := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	r.Header.Set("Authorization", "Bearer anything")
+	if a.authorized(r) {
+		t.Fatal("bearer accepted with no configured tokens")
+	}
+}
+
+func TestHubBroadcastsOnlyChanges(t *testing.T) {
+	states := []stateResponse{
+		{Call: "idle", Camera: "idle", Relay: "off", Online: true},
+		{Call: "idle", Camera: "idle", Relay: "off", Online: true},
+		{Call: "ringing", Camera: "idle", Relay: "off", Online: true},
+		{Call: "ringing", Camera: "idle", Relay: "off", Online: true},
+		{Call: "idle", Camera: "idle", Relay: "off", Online: true},
+	}
+	var index int
+	var mu chan struct{} = make(chan struct{}, 1)
+	mu <- struct{}{}
+
+	fetch := func(context.Context) stateResponse {
+		<-mu
+		state := states[index]
+		if index < len(states)-1 {
+			index++
+		}
+		mu <- struct{}{}
+		return state
+	}
+
+	hub := newStateHub(slog.New(slog.NewTextHandler(io.Discard, nil)), fetch, 5*time.Millisecond)
+	events, cancel := hub.subscribe()
+	defer cancel()
+
+	got := make([]string, 0, 4)
+	deadline := time.After(2 * time.Second)
+	for len(got) < 3 {
+		select {
+		case state := <-events:
+			if len(got) == 0 || got[len(got)-1] != state.Call {
+				got = append(got, state.Call)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for events, got %v", got)
+		}
+	}
+
+	want := []string{"idle", "ringing", "idle"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("event %d = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestHubStopsPollingWithoutSubscribers(t *testing.T) {
+	var calls int
+	fetch := func(context.Context) stateResponse {
+		calls++
+		return stateResponse{Call: "idle", Online: true}
+	}
+	hub := newStateHub(slog.New(slog.NewTextHandler(io.Discard, nil)), fetch, 2*time.Millisecond)
+	events, cancel := hub.subscribe()
+	<-events
+	cancel()
+
+	time.Sleep(50 * time.Millisecond)
+	before := calls
+	time.Sleep(80 * time.Millisecond)
+	if calls > before+1 {
+		t.Fatalf("poller kept running after cancel: %d -> %d", before, calls)
+	}
+
+	hub.mu.Lock()
+	running := hub.running
+	hub.mu.Unlock()
+	if running {
+		t.Fatal("hub still marked as running")
+	}
+}
+
+func TestNormaliseCall(t *testing.T) {
+	cases := map[string]string{
+		"idle":     "idle",
+		"IDLE":     "idle",
+		"":         "idle",
+		"unknown":  "idle",
+		"ringing":  "ringing",
+		"onCall":   "onCall",
+		"answered": "onCall",
+		"weird":    "weird",
+	}
+	for in, want := range cases {
+		if got := normaliseCall(in); got != want {
+			t.Fatalf("normaliseCall(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestHubSendsCurrentStateToLateSubscriber(t *testing.T) {
+	fetch := func(context.Context) stateResponse {
+		return stateResponse{Call: "ringing", Online: true}
+	}
+	hub := newStateHub(slog.New(slog.NewTextHandler(io.Discard, nil)), fetch, 5*time.Millisecond)
+	first, cancelFirst := hub.subscribe()
+	defer cancelFirst()
+	<-first
+
+	second, cancelSecond := hub.subscribe()
+	defer cancelSecond()
+
+	select {
+	case state := <-second:
+		if state.Call != "ringing" {
+			t.Fatalf("late subscriber got %q, want ringing", state.Call)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late subscriber got no initial state")
+	}
+}
