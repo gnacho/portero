@@ -201,7 +201,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		log.Info("call status from Home Assistant", "entity", cfg.callState)
 	}
 
-	a.hub = newStateHub(a.fetchState, time.Second)
+	a.hub = newStateHub(log, a.fetchState, time.Second)
 	return a, nil
 }
 
@@ -386,8 +386,12 @@ func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	a.log.Info("events subscriber connected", "remote", r.RemoteAddr)
 	events, cancel := a.hub.subscribe()
-	defer cancel()
+	defer func() {
+		a.log.Info("events subscriber gone", "remote", r.RemoteAddr)
+		cancel()
+	}()
 
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
@@ -442,17 +446,17 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch body.Action {
 	case "answer":
-		if err := a.press(r.Context(), a.cfg.btnAnswer); err != nil {
+		if err := a.callCommand(r.Context(), a.cfg.btnAnswer, "answer"); err != nil {
 			a.fail(w, err)
 			return
 		}
 	case "hangup":
-		if err := a.press(r.Context(), a.cfg.btnHangup); err != nil {
+		if err := a.callCommand(r.Context(), a.cfg.btnHangup, "cancel"); err != nil {
 			a.fail(w, err)
 			return
 		}
 	case "reject":
-		if err := a.press(r.Context(), a.cfg.btnReject); err != nil {
+		if err := a.callCommand(r.Context(), a.cfg.btnReject, "cancel"); err != nil {
 			a.fail(w, err)
 			return
 		}
@@ -471,6 +475,15 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 func (a *app) fail(w http.ResponseWriter, err error) {
 	a.log.Error("action", "err", err)
 	writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+}
+
+// callCommand prefers the doorbell ISAPI path: the Home Assistant add-on errors
+// on this unit when answering or hanging up.
+func (a *app) callCommand(ctx context.Context, fallbackEntity, cmd string) error {
+	if a.bell != nil {
+		return a.bell.callSignal(ctx, cmd)
+	}
+	return a.press(ctx, fallbackEntity)
 }
 
 func (a *app) press(ctx context.Context, entity string) error {

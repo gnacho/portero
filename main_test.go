@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -75,7 +77,7 @@ func TestHubBroadcastsOnlyChanges(t *testing.T) {
 		return state
 	}
 
-	hub := newStateHub(fetch, 5*time.Millisecond)
+	hub := newStateHub(slog.New(slog.NewTextHandler(io.Discard, nil)), fetch, 5*time.Millisecond)
 	events, cancel := hub.subscribe()
 	defer cancel()
 
@@ -106,7 +108,7 @@ func TestHubStopsPollingWithoutSubscribers(t *testing.T) {
 		calls++
 		return stateResponse{Call: "idle", Online: true}
 	}
-	hub := newStateHub(fetch, 2*time.Millisecond)
+	hub := newStateHub(slog.New(slog.NewTextHandler(io.Discard, nil)), fetch, 2*time.Millisecond)
 	events, cancel := hub.subscribe()
 	<-events
 	cancel()
@@ -148,7 +150,7 @@ func TestHubSendsCurrentStateToLateSubscriber(t *testing.T) {
 	fetch := func(context.Context) stateResponse {
 		return stateResponse{Call: "ringing", Online: true}
 	}
-	hub := newStateHub(fetch, 5*time.Millisecond)
+	hub := newStateHub(slog.New(slog.NewTextHandler(io.Discard, nil)), fetch, 5*time.Millisecond)
 	first, cancelFirst := hub.subscribe()
 	defer cancelFirst()
 	<-first

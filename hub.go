@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -10,6 +11,7 @@ import (
 // broadcasts every change. One poller keeps the load on Home Assistant constant
 // no matter how many clients are connected.
 type stateHub struct {
+	log      *slog.Logger
 	fetch    func(context.Context) stateResponse
 	interval time.Duration
 
@@ -19,8 +21,9 @@ type stateHub struct {
 	running bool
 }
 
-func newStateHub(fetch func(context.Context) stateResponse, interval time.Duration) *stateHub {
+func newStateHub(log *slog.Logger, fetch func(context.Context) stateResponse, interval time.Duration) *stateHub {
 	return &stateHub{
+		log:      log,
 		fetch:    fetch,
 		interval: interval,
 		subs:     make(map[chan stateResponse]bool),
@@ -70,6 +73,7 @@ func (h *stateHub) run() {
 			h.last.Online != state.Online
 		if changed {
 			h.last = &state
+			h.log.Info("call state changed", "call", state.Call, "subscribers", len(h.subs))
 		}
 		// Every subscriber gets the current state at least once; after that,
 		// only changes are sent.

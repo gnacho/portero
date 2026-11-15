@@ -161,6 +161,31 @@ func (d *doorbellClient) closeChannel(ctx context.Context) error {
 	return nil
 }
 
+// callSignal sends an answer or cancel command. The Home Assistant add-on fails
+// on this unit, but the device accepts the ISAPI call directly.
+func (d *doorbellClient) callSignal(ctx context.Context, cmd string) error {
+	body := fmt.Sprintf(`{"CallSignal":{"cmdType":%q}}`, cmd)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		d.baseURL+"/ISAPI/VideoIntercom/callSignal?format=json", strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	payload, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("callSignal %s: %s", cmd, res.Status)
+	}
+	if !bytes.Contains(payload, []byte(`"statusCode"`)) || bytes.Contains(payload, []byte("notSupport")) {
+		return fmt.Errorf("callSignal %s: rejected: %s", cmd, strings.TrimSpace(string(payload)))
+	}
+	return nil
+}
+
 // talk opens the two-way audio channel, streams the µ-law body to the device and
 // closes the channel when the reader ends or the context is cancelled.
 //
