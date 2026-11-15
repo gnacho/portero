@@ -38,6 +38,7 @@ type config struct {
 	stream     string
 	authUser   string
 	authPass   string
+	tokens     []string
 	camera     string
 	callState  string
 	relay      string
@@ -64,6 +65,7 @@ func loadConfig() (config, error) {
 		stream:     env("STREAM", "hikvision-doorbell"),
 		authUser:   os.Getenv("AUTH_USER"),
 		authPass:   os.Getenv("AUTH_PASS"),
+		tokens:     splitTokens(os.Getenv("DEVICE_TOKENS")),
 		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
 		callState:  env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
 		relay:      env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
@@ -94,6 +96,16 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 
+func splitTokens(raw string) []string {
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		if token := strings.TrimSpace(part); token != "" {
+			out = append(out, token)
+		}
+	}
+	return out
+}
+
 type app struct {
 	cfg    config
 	log    *slog.Logger
@@ -101,6 +113,7 @@ type app struct {
 	whep   *httputil.ReverseProxy
 	snap   *httputil.ReverseProxy
 	media  *httputil.ReverseProxy
+	hub    *stateHub
 }
 
 func newApp(cfg config, log *slog.Logger) (*app, error) {
@@ -172,6 +185,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			http.Error(w, "snapshot unavailable", http.StatusBadGateway)
 		},
 	}
+	a.hub = newStateHub(a.fetchState, time.Second)
 	return a, nil
 }
 
@@ -187,6 +201,7 @@ func (a *app) handler() http.Handler {
 		fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /api/state", a.handleState)
+	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("POST /api/action", a.handleAction)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.Handle("GET /api/snapshot.jpg", a.snap)
@@ -220,17 +235,33 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		user, pass, ok := r.BasicAuth()
-		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(a.cfg.authUser)) == 1
-		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.authPass)) == 1
-		if !ok || !userOK || !passOK {
-			w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if a.authorized(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		next.ServeHTTP(w, r)
+		w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
+}
+
+func (a *app) authorized(r *http.Request) bool {
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+		for _, want := range a.cfg.tokens {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+				return true
+			}
+		}
+		return false
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(a.cfg.authUser)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.authPass)) == 1
+	return userOK && passOK
 }
 
 type haState struct {
@@ -270,8 +301,7 @@ type stateResponse struct {
 	Errors    []string  `json:"errors,omitempty"`
 }
 
-func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func (a *app) fetchState(ctx context.Context) stateResponse {
 	var (
 		wg                  sync.WaitGroup
 		call, camera, relay haState
@@ -296,7 +326,7 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	go fetch(a.cfg.relay, &relay)
 	wg.Wait()
 
-	out := stateResponse{
+	return stateResponse{
 		Call:      call.State,
 		Camera:    camera.State,
 		Relay:     relay.State,
@@ -304,7 +334,46 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
-	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.fetchState(r.Context()))
+}
+
+func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	events, cancel := a.hub.subscribe()
+	defer cancel()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case state := <-events:
+			payload, err := json.Marshal(state)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(w, "data: %s\n\n", payload)
+			flusher.Flush()
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 type actionRequest struct {

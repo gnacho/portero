@@ -1,0 +1,87 @@
+package main
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// stateHub polls the doorbell state while at least one client is subscribed and
+// broadcasts every change. One poller keeps the load on Home Assistant constant
+// no matter how many clients are connected.
+type stateHub struct {
+	fetch    func(context.Context) stateResponse
+	interval time.Duration
+
+	mu      sync.Mutex
+	subs    map[chan stateResponse]struct{}
+	last    *stateResponse
+	running bool
+}
+
+func newStateHub(fetch func(context.Context) stateResponse, interval time.Duration) *stateHub {
+	return &stateHub{
+		fetch:    fetch,
+		interval: interval,
+		subs:     make(map[chan stateResponse]struct{}),
+	}
+}
+
+// subscribe registers a client. The returned cancel function removes it; the
+// channel is never closed so the poller can send without checking membership.
+func (h *stateHub) subscribe() (<-chan stateResponse, func()) {
+	ch := make(chan stateResponse, 4)
+
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	if h.last != nil {
+		ch <- *h.last
+	}
+	start := !h.running
+	h.running = true
+	h.mu.Unlock()
+
+	if start {
+		go h.run()
+	}
+
+	cancel := func() {
+		h.mu.Lock()
+		delete(h.subs, ch)
+		h.mu.Unlock()
+	}
+	return ch, cancel
+}
+
+func (h *stateHub) run() {
+	for {
+		h.mu.Lock()
+		if len(h.subs) == 0 {
+			h.running = false
+			h.mu.Unlock()
+			return
+		}
+		h.mu.Unlock()
+
+		state := h.fetch(context.Background())
+
+		h.mu.Lock()
+		changed := h.last == nil ||
+			h.last.Call != state.Call ||
+			h.last.Camera != state.Camera ||
+			h.last.Relay != state.Relay ||
+			h.last.Online != state.Online
+		if changed {
+			h.last = &state
+			for ch := range h.subs {
+				select {
+				case ch <- state:
+				default:
+				}
+			}
+		}
+		h.mu.Unlock()
+
+		time.Sleep(h.interval)
+	}
+}
