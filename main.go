@@ -40,6 +40,7 @@ type config struct {
 	authPass   string
 	tokens     []string
 	doorURL    string
+	talkMax    time.Duration
 	doorUser   string
 	doorPass   string
 	camera     string
@@ -70,6 +71,7 @@ func loadConfig() (config, error) {
 		authPass:   os.Getenv("AUTH_PASS"),
 		tokens:     splitTokens(os.Getenv("DEVICE_TOKENS")),
 		doorURL:    strings.TrimRight(env("DOORBELL_URL", ""), "/"),
+		talkMax:    120 * time.Second,
 		doorUser:   os.Getenv("DOORBELL_USER"),
 		doorPass:   os.Getenv("DOORBELL_PASS"),
 		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
@@ -217,6 +219,7 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("POST /api/action", a.handleAction)
+	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.Handle("GET /api/snapshot.jpg", a.snap)
 	mux.Handle("GET /go2rtc/", a.media)
@@ -405,6 +408,26 @@ func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// talkBytesPerSecond is G.711 µ-law at 8 kHz mono, plus headroom.
+const talkBytesPerSecond = 8 * 1024
+
+func (a *app) handleTalk(w http.ResponseWriter, r *http.Request) {
+	if a.bell == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "doorbell audio not configured"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.talkMax)
+	defer cancel()
+
+	limit := int64(a.cfg.talkMax.Seconds()) * talkBytesPerSecond
+	if err := a.bell.talk(ctx, io.LimitReader(r.Body, limit)); err != nil {
+		a.log.Error("talk", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"result": "ok"})
 }
 
 type actionRequest struct {

@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -86,4 +91,168 @@ func normaliseCall(raw string) string {
 	default:
 		return strings.ToLower(raw)
 	}
+}
+
+// challenge performs an unauthenticated request to obtain a fresh digest
+// challenge. Hikvision invalidates a nonce after use, and a streamed body can
+// not be replayed across the 401 retry, so the audio upload signs itself with a
+// nonce fetched immediately before.
+func (d *doorbellClient) challenge(ctx context.Context) (*digest.Challenge, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+"/ISAPI/System/TwoWayAudio/channels", nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+	if res.StatusCode != http.StatusUnauthorized {
+		return nil, fmt.Errorf("challenge: unexpected status %s", res.Status)
+	}
+	chal, err := digest.FindChallenge(res.Header)
+	if err != nil {
+		return nil, fmt.Errorf("challenge: %w", err)
+	}
+	return chal, nil
+}
+
+func (d *doorbellClient) openChannel(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		d.baseURL+"/ISAPI/System/TwoWayAudio/channels/1/open", nil)
+	if err != nil {
+		return "", err
+	}
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("open: %s", res.Status)
+	}
+	var payload struct {
+		SessionID string `xml:"sessionId"`
+	}
+	if err := xml.Unmarshal(body, &payload); err == nil && payload.SessionID != "" {
+		return payload.SessionID, nil
+	}
+	return "", nil
+}
+
+func (d *doorbellClient) closeChannel(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		d.baseURL+"/ISAPI/System/TwoWayAudio/channels/1/close", nil)
+	if err != nil {
+		return err
+	}
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("close: %s", res.Status)
+	}
+	return nil
+}
+
+// talk opens the two-way audio channel, streams the µ-law body to the device and
+// closes the channel when the reader ends or the context is cancelled.
+//
+// The device does not accept a chunked body: the audio request must carry
+// Content-Length: 0 and the raw µ-law frames are written on the same socket
+// after the response headers, paced at the codec rate.
+func (d *doorbellClient) talk(ctx context.Context, audio io.Reader) error {
+	if _, err := d.openChannel(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.closeChannel(closeCtx)
+	}()
+
+	chal, err := d.challenge(ctx)
+	if err != nil {
+		return err
+	}
+	const audioPath = "/ISAPI/System/TwoWayAudio/channels/1/audioData"
+	creds, err := digest.Digest(chal, digest.Options{
+		Method:   http.MethodPut,
+		URI:      audioPath,
+		Username: d.username,
+		Password: d.password,
+	})
+	if err != nil {
+		return err
+	}
+
+	parsed, err := url.Parse(d.baseURL)
+	if err != nil {
+		return err
+	}
+	addr := parsed.Host
+	if parsed.Port() == "" {
+		addr = parsed.Host + ":80"
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	header := fmt.Sprintf(
+		"PUT %s HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\n"+
+			"Content-Type: application/octet-stream\r\nContent-Length: 0\r\n"+
+			"Connection: close\r\n\r\n",
+		audioPath, parsed.Host, creds.String())
+	if _, err := io.WriteString(conn, header); err != nil {
+		return err
+	}
+
+	reader := bufio.NewReader(conn)
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	res, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("audioData: %s", res.Status)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	// Pace the frames at 8 kHz µ-law so the device is not flooded.
+	buf := make([]byte, 320)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := audio.Read(buf)
+		if n > 0 {
+			if _, err := conn.Write(buf[:n]); err != nil {
+				return err
+			}
+			time.Sleep(time.Duration(n) * time.Second / 8000)
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+
+	// Trailing silence so the last syllable is not cut.
+	silence := bytes.Repeat([]byte{0xff}, 800)
+	_, _ = conn.Write(silence)
+	time.Sleep(100 * time.Millisecond)
+	return nil
 }
