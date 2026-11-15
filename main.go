@@ -39,6 +39,9 @@ type config struct {
 	authUser   string
 	authPass   string
 	tokens     []string
+	doorURL    string
+	doorUser   string
+	doorPass   string
 	camera     string
 	callState  string
 	relay      string
@@ -66,6 +69,9 @@ func loadConfig() (config, error) {
 		authUser:   os.Getenv("AUTH_USER"),
 		authPass:   os.Getenv("AUTH_PASS"),
 		tokens:     splitTokens(os.Getenv("DEVICE_TOKENS")),
+		doorURL:    strings.TrimRight(env("DOORBELL_URL", ""), "/"),
+		doorUser:   os.Getenv("DOORBELL_USER"),
+		doorPass:   os.Getenv("DOORBELL_PASS"),
 		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
 		callState:  env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
 		relay:      env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
@@ -113,6 +119,7 @@ type app struct {
 	whep   *httputil.ReverseProxy
 	snap   *httputil.ReverseProxy
 	media  *httputil.ReverseProxy
+	bell   *doorbellClient
 	hub    *stateHub
 }
 
@@ -185,6 +192,13 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			http.Error(w, "snapshot unavailable", http.StatusBadGateway)
 		},
 	}
+	if cfg.doorURL != "" && cfg.doorUser != "" && cfg.doorPass != "" {
+		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
+		log.Info("call status from the doorbell", "url", cfg.doorURL)
+	} else {
+		log.Info("call status from Home Assistant", "entity", cfg.callState)
+	}
+
 	a.hub = newStateHub(a.fetchState, time.Second)
 	return a, nil
 }
@@ -321,7 +335,24 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		*dst = st
 	}
 	wg.Add(3)
-	go fetch(a.cfg.callState, &call)
+	if a.bell != nil {
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
+			defer cancel()
+			raw, err := a.bell.callStatus(ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, "doorbell: "+err.Error())
+				call.State = "unknown"
+				return
+			}
+			call.State = normaliseCall(raw)
+		}()
+	} else {
+		go fetch(a.cfg.callState, &call)
+	}
 	go fetch(a.cfg.camera, &camera)
 	go fetch(a.cfg.relay, &relay)
 	wg.Wait()

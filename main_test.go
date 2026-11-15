@@ -125,3 +125,21 @@ func TestHubStopsPollingWithoutSubscribers(t *testing.T) {
 		t.Fatal("hub still marked as running")
 	}
 }
+
+func TestNormaliseCall(t *testing.T) {
+	cases := map[string]string{
+		"idle":     "idle",
+		"IDLE":     "idle",
+		"":         "idle",
+		"unknown":  "idle",
+		"ringing":  "ringing",
+		"onCall":   "onCall",
+		"answered": "onCall",
+		"weird":    "weird",
+	}
+	for in, want := range cases {
+		if got := normaliseCall(in); got != want {
+			t.Fatalf("normaliseCall(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
