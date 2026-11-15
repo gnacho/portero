@@ -140,6 +140,24 @@ html, body {
   color: var(--muted);
 }
 
+.resume {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 14px 22px;
+  border-radius: 999px;
+  border: 1px solid var(--blue);
+  background: rgba(11, 15, 20, .82);
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+
+.resume:hover { background: rgba(63, 140, 255, .18); }
+
 .actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

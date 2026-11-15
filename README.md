@@ -12,6 +12,8 @@ unnecessary, and publishing HA to the internet is not an option here.
 - Live video and camera audio over WebRTC (WHEP against go2rtc).
 - Answer, hang up, reject and open the pedestrian door.
 - Call state indicator polled from Home Assistant.
+- The stream closes when the call ends or when hanging up, and a "Ver cámara"
+  button reopens it. While the page is idle no RTSP session is kept open.
 - Installable PWA shell (no build step, no framework).
 
 No microphone in v1: this doorbell rejects RTSP backchannel, so two-way audio

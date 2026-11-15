@@ -11,8 +11,12 @@ const openBtn = $("openBtn");
 const openLabel = $("openLabel");
 const meta = $("meta");
 const player = $("player");
+const resumeBtn = $("resume");
 
 let pc = null;
+let paused = false;
+let prevCall = null;
+let ringCooldown = 0;
 let retry = 0;
 let retryTimer = null;
 let lastState = null;
@@ -53,6 +57,9 @@ function waitIce(conn, timeout = 2500) {
 
 async function connect() {
   clearTimeout(retryTimer);
+  paused = false;
+  resumeBtn.hidden = true;
+  video.poster = "";
   if (pc) {
     pc.close();
     pc = null;
@@ -100,7 +107,23 @@ async function connect() {
   }
 }
 
+function stopStream(reason) {
+  paused = true;
+  clearTimeout(retryTimer);
+  retry = 0;
+  if (pc) {
+    pc.close();
+    pc = null;
+  }
+  video.srcObject = null;
+  video.poster = "/api/snapshot.jpg?ts=" + Date.now();
+  resumeBtn.hidden = false;
+  setStatus("En pausa", "idle");
+  showNote(reason || "Vídeo cerrado");
+}
+
 function scheduleRetry(err) {
+  if (paused) return;
   if (pc) {
     pc.close();
     pc = null;
@@ -121,15 +144,20 @@ async function refreshState() {
     lastState = data;
     const call = (data.call || "").toLowerCase();
     const isRing = !IDLE_STATES.has(call);
+    const wasActive = prevCall !== null && !IDLE_STATES.has(prevCall);
     ringing.hidden = !isRing;
     if (isRing) {
       setStatus("Llamada", "ring");
+      if (paused && Date.now() > ringCooldown) connect();
       if (video.muted) showNote("Llamada entrante. Pulsa el altavoz para oír.");
+    } else if (wasActive && paused === false) {
+      stopStream("Llamada terminada");
     } else if (data.online) {
       setStatus(video.srcObject ? "En vivo" : "Conectando", video.srcObject ? "live" : "idle");
     } else {
       setStatus("HA sin respuesta", "down");
     }
+    prevCall = call;
     const stamp = new Date(data.updated_at || Date.now());
     meta.textContent = `Portero · ${data.online ? "HA ok" : "HA error"} · ${stamp.toLocaleTimeString("es-ES")}`;
     if (openBtn.dataset.pending === "1") {
@@ -155,6 +183,10 @@ async function act(action, button) {
       throw new Error(body.error || res.status);
     }
     showNote(messageFor(action));
+    if (action === "hangup") {
+      ringCooldown = Date.now() + 8000;
+      stopStream("Has colgado. Vídeo cerrado.");
+    }
   } catch (err) {
     console.error(err);
     showNote("No se pudo ejecutar: " + err.message);
@@ -233,6 +265,10 @@ video.addEventListener("click", () => {
   if (video.paused) video.play().catch(() => {});
 });
 
+resumeBtn.addEventListener("click", () => {
+  connect();
+});
+
 $("reconnect").addEventListener("click", () => {
   retry = 0;
   connect();
@@ -252,7 +288,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && (!pc || pc.connectionState !== "connected")) connect();
+  if (!document.hidden && !paused && (!pc || pc.connectionState !== "connected")) connect();
 });
 
 if ("serviceWorker" in navigator) {
