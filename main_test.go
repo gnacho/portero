@@ -167,3 +167,37 @@ func TestHubSendsCurrentStateToLateSubscriber(t *testing.T) {
 		t.Fatal("late subscriber got no initial state")
 	}
 }
+
+func TestParseDevicesDefault(t *testing.T) {
+	devices, err := parseDevices("", "camera.1", "stream-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 || devices[0].ID != "portero" || devices[0].Kind != "doorbell" {
+		t.Fatalf("unexpected default device: %+v", devices)
+	}
+}
+
+func TestParseDevicesJSON(t *testing.T) {
+	raw := `[{"id":"portero","name":"Portero","kind":"doorbell","camera":"camera.a","stream":"s1"},
+	          {"id":"jardin","camera":"camera.b"}]`
+	devices, err := parseDevices(raw, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 2 || devices[1].Kind != "camera" || devices[1].Name != "jardin" {
+		t.Fatalf("unexpected devices: %+v", devices)
+	}
+}
+
+func TestParseDevicesRejects(t *testing.T) {
+	if _, err := parseDevices(`[{"camera":"x"}]`, "", ""); err == nil {
+		t.Fatal("missing id accepted")
+	}
+	if _, err := parseDevices(`[{"id":"a","camera":"x"},{"id":"a","stream":"y"}]`, "", ""); err == nil {
+		t.Fatal("duplicate id accepted")
+	}
+	if _, err := parseDevices(`[{"id":"a"}]`, "", ""); err == nil {
+		t.Fatal("device without camera or stream accepted")
+	}
+}

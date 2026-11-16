@@ -40,6 +40,7 @@ type config struct {
 	authPass   string
 	tokens     []string
 	doorURL    string
+	devicesRaw string
 	talkMax    time.Duration
 	doorUser   string
 	doorPass   string
@@ -71,6 +72,7 @@ func loadConfig() (config, error) {
 		authPass:   os.Getenv("AUTH_PASS"),
 		tokens:     splitTokens(os.Getenv("DEVICE_TOKENS")),
 		doorURL:    strings.TrimRight(env("DOORBELL_URL", ""), "/"),
+		devicesRaw: os.Getenv("DEVICES"),
 		talkMax:    120 * time.Second,
 		doorUser:   os.Getenv("DOORBELL_USER"),
 		doorPass:   os.Getenv("DOORBELL_PASS"),
@@ -115,14 +117,15 @@ func splitTokens(raw string) []string {
 }
 
 type app struct {
-	cfg    config
-	log    *slog.Logger
-	client *http.Client
-	whep   *httputil.ReverseProxy
-	snap   *httputil.ReverseProxy
-	media  *httputil.ReverseProxy
-	bell   *doorbellClient
-	hub    *stateHub
+	cfg     config
+	log     *slog.Logger
+	client  *http.Client
+	whep    *httputil.ReverseProxy
+	snap    *httputil.ReverseProxy
+	media   *httputil.ReverseProxy
+	bell    *doorbellClient
+	devices []Device
+	hub     *stateHub
 }
 
 func newApp(cfg config, log *slog.Logger) (*app, error) {
@@ -194,6 +197,13 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			http.Error(w, "snapshot unavailable", http.StatusBadGateway)
 		},
 	}
+	devices, err := parseDevices(cfg.devicesRaw, cfg.camera, cfg.stream)
+	if err != nil {
+		return nil, err
+	}
+	a.devices = devices
+	log.Info("devices", "count", len(devices))
+
 	if cfg.doorURL != "" && cfg.doorUser != "" && cfg.doorPass != "" {
 		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
 		log.Info("call status from the doorbell", "url", cfg.doorURL)
@@ -218,6 +228,8 @@ func (a *app) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
+	mux.HandleFunc("GET /api/devices", a.handleDevices)
+	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
 	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
@@ -372,6 +384,57 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.fetchState(r.Context()))
+}
+
+func (a *app) handleDevices(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.devices)
+}
+
+// handleDeviceSnapshot tries the Home Assistant camera proxy first, which works
+// for every camera integration, and falls back to a go2rtc frame.
+func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
+	device, ok := a.findDevice(r.PathValue("id"))
+	if !ok {
+		http.Error(w, "unknown device", http.StatusNotFound)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if device.Camera != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			a.cfg.haURL+"/api/camera_proxy/"+url.PathEscape(device.Camera), nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+a.cfg.haToken)
+			if res, err := a.client.Do(req); err == nil {
+				defer res.Body.Close()
+				if res.StatusCode == http.StatusOK {
+					w.Header().Set("Content-Type", "image/jpeg")
+					w.Header().Set("Cache-Control", "no-store")
+					_, _ = io.Copy(w, io.LimitReader(res.Body, 8<<20))
+					return
+				}
+			}
+		}
+	}
+
+	if device.Stream == "" {
+		http.Error(w, "no snapshot available", http.StatusNotFound)
+		return
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			target, _ := url.Parse(a.cfg.go2rtcURL + "/api/frame.jpeg")
+			pr.Out.URL.Scheme = target.Scheme
+			pr.Out.URL.Host = target.Host
+			pr.Out.URL.Path = target.Path
+			pr.Out.URL.RawQuery = url.Values{"src": {device.Stream}}.Encode()
+			pr.Out.Host = target.Host
+		},
+		Transport: a.client.Transport,
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	proxy.ServeHTTP(w, r)
 }
 
 func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
