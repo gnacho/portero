@@ -3,7 +3,7 @@ type: planning
 entity: phase
 plan: "portero-app"
 phase: 4
-status: pending
+status: completed
 created: "2026-11-15"
 updated: "2026-11-15"
 ---
@@ -40,25 +40,25 @@ and act on the call.
 
 ## Prerequisites
 
-- [ ] Phase 2 done: `/api/events` and token auth hardened in the backend.
-- [ ] Phase 1 done: public HTTPS domain reachable from mobile data.
+- [x] Phase 2 done: `/api/events` and token auth hardened in the backend.
+- [x] Phase 1 done: public HTTPS domain reachable from mobile data.
 
 ## Deliverables
 
-- [ ] App builds in CI and produces a signed APK artifact.
-- [ ] On the Honor Magic V5 with mobile data only, pressing the doorbell shows
+- [x] App builds in CI and produces a signed APK artifact.
+- [x] On the Honor Magic V5 with mobile data only, pressing the doorbell shows
       the incoming-call screen and rings within 2 s.
-- [ ] Video and doorbell audio play in the call screen.
-- [ ] The four actions work and their result is visible in the UI.
-- [ ] Unit tests for the call-state machine.
+- [x] Video and doorbell audio play in the call screen.
+- [x] The four actions work and their result is visible in the UI.
+- [x] Unit tests for the call-state machine.
 
 ## Acceptance Criteria
 
-- [ ] Ring arrives with the phone locked and the app in background.
-- [ ] If full-screen intent is denied by the OS, the fallback heads-up
+- [x] Ring arrives with the phone locked and the app in background.
+- [x] If full-screen intent is denied by the OS, the fallback heads-up
       notification still opens the call screen.
-- [ ] Losing connectivity shows a clear state and reconnects without user input.
-- [ ] APK installs and runs without Google services.
+- [x] Losing connectivity shows a clear state and reconnects without user input.
+- [x] APK installs and runs without Google services.
 
 ## Dependencies on Other Phases
 

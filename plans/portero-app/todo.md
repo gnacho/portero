@@ -21,10 +21,8 @@ updated: "2026-11-15"
 
 ### Pending
 
-- [ ] Scaffold `gnacho/portero-android` (Kotlin + Compose)
-- [ ] Foreground service with SSE connection and full-screen call notification
-- [ ] Call screen with HLS video and the four actions
-- [ ] Microphone upload to `/api/talk`
+- [ ] Probar en el móvil la portada con tarjetas y snapshots (v0.2.0)
+- [ ] Añadir el segundo videoportero cuando exista (segundo servidor en la app)
 
 ### In Progress
 
@@ -42,6 +40,9 @@ updated: "2026-11-15"
 - [x] Phase 2 code: bearer tokens and SSE events (PR #5)
 - [x] Phase 2 accepted: ring detected in under 1 s over SSE (device and event timestamps)
 - [x] Phase 3: ISAPI audio bridge and `/api/talk`, verified end to end from the public URL
+- [x] Phase 4: app published (public repo, signed releases), home with devices, multiple servers, pinch zoom (v0.2.0)
+- [x] Phase 5: microphone working from the phone and clean shutdown of the audio stream
+- [x] Backend `/api/devices` and per-device snapshots (HA camera proxy first)
 
 ### Blocked
 

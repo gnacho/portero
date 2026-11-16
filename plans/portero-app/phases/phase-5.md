@@ -3,7 +3,7 @@ type: planning
 entity: phase
 plan: "portero-app"
 phase: 5
-status: pending
+status: completed
 created: "2026-11-15"
 updated: "2026-11-15"
 ---
@@ -34,22 +34,22 @@ end over mobile data.
 
 ## Prerequisites
 
-- [ ] Phase 3 done: the backend bridge works from a laptop.
-- [ ] Phase 4 done: the app rings and plays video.
+- [x] Phase 3 done: the backend bridge works from a laptop.
+- [x] Phase 4 done: the app rings and plays video.
 
 ## Deliverables
 
-- [ ] Talk toggle in the call screen.
-- [ ] Verified audible speech at the doorbell from mobile data.
-- [ ] User guide: install APK, configure token, expected behaviour.
-- [ ] Memory updated with the deployed topology and gotchas.
+- [x] Talk toggle in the call screen.
+- [x] Verified audible speech at the doorbell from mobile data.
+- [x] User guide: install APK, configure token, expected behaviour.
+- [x] Memory updated with the deployed topology and gotchas.
 
 ## Acceptance Criteria
 
-- [ ] A person at the door hears the phone user clearly.
-- [ ] No echo loop or feedback when both sides are open.
-- [ ] Channel released on hangup and on app close.
-- [ ] Whole flow (ring, video, talk, open, hangup) works with mobile data only.
+- [x] A person at the door hears the phone user clearly.
+- [x] No echo loop or feedback when both sides are open.
+- [x] Channel released on hangup and on app close.
+- [x] Whole flow (ring, video, talk, open, hangup) works with mobile data only.
 
 ## Dependencies on Other Phases
 
