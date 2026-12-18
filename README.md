@@ -1,84 +1,121 @@
 # portero
 
-Single-page web doorbell for a Hikvision doorbell exposed through Home
-Assistant and go2rtc. One Go binary serves the page, the WebRTC stream and a
-thin authenticated proxy to the Home Assistant REST API.
+Backend and web page for a Hikvision video doorbell, without a vendor cloud.
+
+One small Go binary that:
+
+- serves a single-page doorbell UI (video, audio, answer, hang up, open),
+- proxies go2rtc media over HTTPS,
+- proxies the Home Assistant REST API so the HA token never reaches a browser,
+- reads the call state straight from the doorbell over ISAPI,
+- streams the microphone to the doorbell's two-way audio channel,
+- emits a Server-Sent Events stream for the [Android app](https://github.com/gnacho/portero-android).
 
 Built because opening the whole Home Assistant UI to answer the door is
-unnecessary, and publishing HA to the internet is not an option here.
+unnecessary, and publishing HA itself is not an option.
 
 ## What it does
 
-- Live video and camera audio over WebRTC (WHEP against go2rtc).
-- Answer, hang up, reject and open the pedestrian door.
-- Call state indicator polled from Home Assistant.
-- The stream closes when the call ends or when hanging up, and a "Ver cámara"
-  button reopens it. While the page is idle no RTSP session is kept open.
-- Installable PWA shell (no build step, no framework).
+- Live video and camera audio (HLS through `/go2rtc/`, WebRTC/WHEP on the LAN).
+- Call state from the doorbell's `callStatus` (`idle` → `ring` → `onCall`),
+  exposed as `/api/state` and as `ringing` events on `/api/events`.
+- Answer and cancel go straight to the doorbell over ISAPI (`callSignal`); the
+  Home Assistant add-on errors on some units. The door relay goes through HA.
+- Two-way audio: `POST /api/talk` accepts a G.711 µ-law stream and forwards it to
+  the doorbell's ISAPI channel.
+- The web page closes the stream when the call ends and offers "Ver cámara" to
+  reopen it, so no RTSP session stays open while idle.
+- Per-device bearer tokens next to basic auth; SSE events and `/api/talk`
+  require a token.
 
-No microphone in v1: this doorbell rejects RTSP backchannel, so two-way audio
-needs the ISAPI bridge. The Android app covers that case.
+## What it does not do
+
+- No recording, no snapshots archive, no motion notifications.
+- No multi-user management: one token per device, no roles.
+- No cloud dependency of any kind.
+
+## API
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/healthz` | none | liveness |
+| GET | `/api/state` | basic or bearer | current call, camera and relay state |
+| GET | `/api/events` | basic or bearer | SSE stream of state changes |
+| POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open` |
+| POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
+| POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
+| GET | `/api/snapshot.jpg` | basic or bearer | still frame |
+| GET | `/go2rtc/api/stream.m3u8` | basic or bearer | HLS playlist for a configured stream |
+| GET | `/go2rtc/api/hls/playlist.m3u8` | basic or bearer | HLS media playlist |
+| GET | `/go2rtc/api/hls/segment.ts` | basic or bearer | HLS segment |
+
+Only those three go2rtc paths are proxied, with a sanitised query: `src` has to
+name the configured stream or one declared in `DEVICES`. The rest of the go2rtc
+API, `/api/config` included, stays private.
 
 ## Configuration
 
-All configuration is environment based. See `deploy/portero.conf.example`.
+Environment based. See `deploy/portero.conf.example`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LISTEN` | `:8098` | Listen address |
+| `LISTEN` | `:8098` | listen address |
 | `HA_URL` | `http://127.0.0.1:8123` | Home Assistant base URL |
-| `HA_TOKEN` | required | Long-lived access token |
-| `HA_TOKEN_FILE` | | Read the token from a file instead |
+| `HA_TOKEN` / `HA_TOKEN_FILE` | required | long-lived access token |
 | `GO2RTC_URL` | `http://127.0.0.1:1984` | go2rtc base URL |
 | `STREAM` | `hikvision-doorbell` | go2rtc stream name |
-| `AUTH_USER` / `AUTH_PASS` | | HTTP basic auth, disabled when empty |
-| `ENTITY_CAMERA` | `camera.192_168_1_114` | Camera entity |
-| `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | Call state sensor |
-| `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | Door relay switch |
-| `ENTITY_BUTTON_ANSWER` | `button.videoportero_answer_call` | Answer button |
-| `ENTITY_BUTTON_HANGUP` | `button.videoportero_hangup_call` | Hangup button |
-| `ENTITY_BUTTON_REJECT` | `button.videoportero_reject_call` | Reject button |
+| `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state and audio |
+| `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
+| `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
+| `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
+| `ENTITY_CAMERA` | `camera.192_168_1_114` | camera entity |
+| `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | fallback call sensor |
+| `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | door relay |
 
-The door relay is pulsed: on for 700 ms, then off.
+The door relay is pulsed: on for 700 ms, then off. The turn off is retried, and
+a relay found on at startup is closed, so a restart inside the pulse window
+cannot leave the door unlocked.
 
-## Run
+The service refuses to start without `AUTH_PASS` when `LISTEN` is not a loopback
+address, so a missing password cannot publish the door opener.
 
-```sh
-make build
-HA_TOKEN=... LISTEN=:8098 ./portero
-```
+## Public exposure
 
-Open `http://<host>:8098/`. The browser must reach port 8555/UDP of the go2rtc
-host for WebRTC, which is why this is meant for LAN or WireGuard access, not
-for public exposure.
-
-## Public exposure (FRP)
-
-The backend is published through the home FRP chain, without opening ports on
-the router:
+The reference deployment publishes this backend through the home FRP chain
+without opening router ports:
 
 ```
-Internet -> portero.cloudless.club (164.132.81.106)
-  -> Caddy on the cloudless edge (TLS, Let's Encrypt)
+Internet -> <domain> (edge Caddy, Let's Encrypt)
   -> 127.0.0.1:8280 (frps)
   -> frpc-portero.service on the LAN proxy host
   -> 192.168.1.226:8098
 ```
 
-`/go2rtc/*` is proxied to go2rtc, so HLS (`/go2rtc/api/stream.m3u8?src=...`)
-works from the internet. Two gotchas found in production:
+Two gotchas found in production:
 
-- WebSocket upgrades only work over HTTP/1.1 on this chain. HTTP/2 clients
-  (curl, OkHttp by default) must force HTTP/1.1 or the upgrade returns 400.
-- frpc runs as its own unit (`frpc-portero`) so the other home tunnels are never
-  restarted when this proxy changes.
+- WebSocket upgrades only work over HTTP/1.1 on this chain; HTTP/2 clients get a
+  400. That is why call events use SSE instead of a WebSocket.
+- frpc runs as its own unit so the other home tunnels are never restarted when
+  this proxy changes.
+
+## Build and test
+
+```sh
+make build
+go test ./...
+```
 
 ## Deploy
 
 `deploy/portero.service` is a hardened systemd unit. Copy the binary to
-`/usr/local/bin/portero`, the env file to `/etc/portero/portero.conf` (mode
-0640) and the unit to `/etc/systemd/system/`.
+`/usr/local/bin/portero`, the config to `/etc/portero/portero.conf` (mode 0640)
+and the unit to `/etc/systemd/system/`.
+
+## Android app
+
+[gnacho/portero-android](https://github.com/gnacho/portero-android): incoming-call
+screen, video, actions and microphone over one HTTPS connection.
 
 ## License
 
-TBD.
+TBD until the repository is published.

@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -30,6 +31,10 @@ var embeddedWeb embed.FS
 
 var version = "dev"
 
+// relayOffAttempts is how many times the relay turn off is retried before
+// giving up and logging the failure.
+const relayOffAttempts = 3
+
 type config struct {
 	listen     string
 	haURL      string
@@ -38,6 +43,12 @@ type config struct {
 	stream     string
 	authUser   string
 	authPass   string
+	tokens     []string
+	doorURL    string
+	devicesRaw string
+	talkMax    time.Duration
+	doorUser   string
+	doorPass   string
 	camera     string
 	callState  string
 	relay      string
@@ -64,6 +75,12 @@ func loadConfig() (config, error) {
 		stream:     env("STREAM", "hikvision-doorbell"),
 		authUser:   os.Getenv("AUTH_USER"),
 		authPass:   os.Getenv("AUTH_PASS"),
+		tokens:     splitTokens(os.Getenv("DEVICE_TOKENS")),
+		doorURL:    strings.TrimRight(env("DOORBELL_URL", ""), "/"),
+		devicesRaw: os.Getenv("DEVICES"),
+		talkMax:    120 * time.Second,
+		doorUser:   os.Getenv("DOORBELL_USER"),
+		doorPass:   os.Getenv("DOORBELL_PASS"),
 		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
 		callState:  env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
 		relay:      env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
@@ -94,16 +111,50 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 
+func splitTokens(raw string) []string {
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		if token := strings.TrimSpace(part); token != "" {
+			out = append(out, token)
+		}
+	}
+	return out
+}
+
 type app struct {
-	cfg    config
-	log    *slog.Logger
-	client *http.Client
-	whep   *httputil.ReverseProxy
-	snap   *httputil.ReverseProxy
-	media  *httputil.ReverseProxy
+	cfg     config
+	log     *slog.Logger
+	client  *http.Client
+	whep    *httputil.ReverseProxy
+	snap    *httputil.ReverseProxy
+	media   *httputil.ReverseProxy
+	bell    *doorbellClient
+	devices []Device
+	streams map[string]bool
+
+	errMu      sync.Mutex
+	lastErrors string
+	hub        *stateHub
+}
+
+// listensOnLoopback reports whether the address only accepts local clients.
+// An empty host (":8098") binds every interface, so it is not loopback.
+func listensOnLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func newApp(cfg config, log *slog.Logger) (*app, error) {
+	if cfg.authPass == "" && !listensOnLoopback(cfg.listen) {
+		return nil, fmt.Errorf("AUTH_PASS is required to listen on %q, which is not loopback", cfg.listen)
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
@@ -172,6 +223,30 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			http.Error(w, "snapshot unavailable", http.StatusBadGateway)
 		},
 	}
+	devices, err := parseDevices(cfg.devicesRaw, cfg.camera, cfg.stream)
+	if err != nil {
+		return nil, err
+	}
+	a.devices = devices
+	a.streams = map[string]bool{}
+	if cfg.stream != "" {
+		a.streams[cfg.stream] = true
+	}
+	for _, d := range devices {
+		if d.Stream != "" {
+			a.streams[d.Stream] = true
+		}
+	}
+	log.Info("devices", "count", len(devices), "streams", len(a.streams))
+
+	if cfg.doorURL != "" && cfg.doorUser != "" && cfg.doorPass != "" {
+		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
+		log.Info("call status from the doorbell", "url", cfg.doorURL)
+	} else {
+		log.Info("call status from Home Assistant", "entity", cfg.callState)
+	}
+
+	a.hub = newStateHub(log, a.fetchState, time.Second)
 	return a, nil
 }
 
@@ -187,11 +262,14 @@ func (a *app) handler() http.Handler {
 		fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /api/state", a.handleState)
+	mux.HandleFunc("GET /api/events", a.handleEvents)
+	mux.HandleFunc("GET /api/devices", a.handleDevices)
+	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
+	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.Handle("GET /api/snapshot.jpg", a.snap)
-	mux.Handle("GET /go2rtc/", a.media)
-	mux.Handle("POST /go2rtc/", a.media)
+	mux.HandleFunc("GET /go2rtc/", a.handleMedia)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			page, err := fs.ReadFile(web, "index.html")
@@ -212,7 +290,7 @@ func (a *app) handler() http.Handler {
 
 func (a *app) withAuth(next http.Handler) http.Handler {
 	if a.cfg.authPass == "" {
-		a.log.Warn("AUTH_PASS is empty, serving without authentication")
+		a.log.Warn("AUTH_PASS is empty, serving the loopback address without authentication")
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -220,17 +298,33 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		user, pass, ok := r.BasicAuth()
-		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(a.cfg.authUser)) == 1
-		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.authPass)) == 1
-		if !ok || !userOK || !passOK {
-			w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if a.authorized(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		next.ServeHTTP(w, r)
+		w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
+}
+
+func (a *app) authorized(r *http.Request) bool {
+	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
+		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+		for _, want := range a.cfg.tokens {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+				return true
+			}
+		}
+		return false
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(a.cfg.authUser)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.authPass)) == 1
+	return userOK && passOK
 }
 
 type haState struct {
@@ -270,8 +364,7 @@ type stateResponse struct {
 	Errors    []string  `json:"errors,omitempty"`
 }
 
-func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func (a *app) fetchState(ctx context.Context) stateResponse {
 	var (
 		wg                  sync.WaitGroup
 		call, camera, relay haState
@@ -291,12 +384,30 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		*dst = st
 	}
 	wg.Add(3)
-	go fetch(a.cfg.callState, &call)
+	if a.bell != nil {
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
+			defer cancel()
+			raw, err := a.bell.callStatus(ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, "doorbell: "+err.Error())
+				call.State = "unknown"
+				return
+			}
+			call.State = normaliseCall(raw)
+		}()
+	} else {
+		go fetch(a.cfg.callState, &call)
+	}
 	go fetch(a.cfg.camera, &camera)
 	go fetch(a.cfg.relay, &relay)
 	wg.Wait()
+	a.logStateErrors(errs)
 
-	out := stateResponse{
+	return stateResponse{
 		Call:      call.State,
 		Camera:    camera.State,
 		Relay:     relay.State,
@@ -304,7 +415,175 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
-	writeJSON(w, http.StatusOK, out)
+}
+
+// mediaPaths are the only go2rtc paths the clients need through the tunnel.
+// Everything else, and /api/config above all, stays private.
+var mediaPaths = map[string][]string{
+	"/api/stream.m3u8":       {"src"},
+	"/api/hls/playlist.m3u8": {"id"},
+	"/api/hls/segment.ts":    {"id", "n"},
+}
+
+// handleMedia proxies the HLS paths to go2rtc with a sanitised query: an
+// unknown path is a 404 and src has to name a configured stream.
+func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/go2rtc")
+	allowed, ok := mediaPaths[path]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	in := r.URL.Query()
+	out := url.Values{}
+	for _, key := range allowed {
+		if value := in.Get(key); value != "" {
+			out.Set(key, value)
+		}
+	}
+	if _, needsSrc := out["src"]; !needsSrc && path == "/api/stream.m3u8" {
+		out.Set("src", a.cfg.stream)
+	}
+	if src := out.Get("src"); src != "" && !a.streams[src] {
+		a.log.Warn("media proxy rejected an unknown stream", "src", src)
+		http.NotFound(w, r)
+		return
+	}
+	r.URL.RawQuery = out.Encode()
+	a.media.ServeHTTP(w, r)
+}
+
+// logStateErrors logs the broken sources once per change: the state is polled
+// every second, so logging each poll would flood the journal.
+func (a *app) logStateErrors(errs []string) {
+	current := strings.Join(errs, " | ")
+	a.errMu.Lock()
+	previous := a.lastErrors
+	a.lastErrors = current
+	a.errMu.Unlock()
+	if current == previous {
+		return
+	}
+	if current == "" {
+		a.log.Info("state sources recovered")
+		return
+	}
+	a.log.Error("state sources failing", "count", len(errs), "errors", current)
+}
+
+func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.fetchState(r.Context()))
+}
+
+func (a *app) handleDevices(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.devices)
+}
+
+// handleDeviceSnapshot tries the Home Assistant camera proxy first, which works
+// for every camera integration, and falls back to a go2rtc frame.
+func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
+	device, ok := a.findDevice(r.PathValue("id"))
+	if !ok {
+		http.Error(w, "unknown device", http.StatusNotFound)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if device.Camera != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			a.cfg.haURL+"/api/camera_proxy/"+url.PathEscape(device.Camera), nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+a.cfg.haToken)
+			if res, err := a.client.Do(req); err == nil {
+				defer res.Body.Close()
+				if res.StatusCode == http.StatusOK {
+					w.Header().Set("Content-Type", "image/jpeg")
+					w.Header().Set("Cache-Control", "no-store")
+					_, _ = io.Copy(w, io.LimitReader(res.Body, 8<<20))
+					return
+				}
+			}
+		}
+	}
+
+	if device.Stream == "" {
+		http.Error(w, "no snapshot available", http.StatusNotFound)
+		return
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			target, _ := url.Parse(a.cfg.go2rtcURL + "/api/frame.jpeg")
+			pr.Out.URL.Scheme = target.Scheme
+			pr.Out.URL.Host = target.Host
+			pr.Out.URL.Path = target.Path
+			pr.Out.URL.RawQuery = url.Values{"src": {device.Stream}}.Encode()
+			pr.Out.Host = target.Host
+		},
+		Transport: a.client.Transport,
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	proxy.ServeHTTP(w, r)
+}
+
+func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	a.log.Info("events subscriber connected", "remote", r.RemoteAddr)
+	events, cancel := a.hub.subscribe()
+	defer func() {
+		a.log.Info("events subscriber gone", "remote", r.RemoteAddr)
+		cancel()
+	}()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case state := <-events:
+			payload, err := json.Marshal(state)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(w, "data: %s\n\n", payload)
+			flusher.Flush()
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+// talkBytesPerSecond is G.711 µ-law at 8 kHz mono, plus headroom.
+const talkBytesPerSecond = 8 * 1024
+
+func (a *app) handleTalk(w http.ResponseWriter, r *http.Request) {
+	if a.bell == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "doorbell audio not configured"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.talkMax)
+	defer cancel()
+
+	limit := int64(a.cfg.talkMax.Seconds()) * talkBytesPerSecond
+	if err := a.bell.talk(ctx, io.LimitReader(r.Body, limit)); err != nil {
+		a.log.Error("talk", "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"result": "ok"})
 }
 
 type actionRequest struct {
@@ -319,17 +598,17 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch body.Action {
 	case "answer":
-		if err := a.press(r.Context(), a.cfg.btnAnswer); err != nil {
+		if err := a.callCommand(r.Context(), a.cfg.btnAnswer, "answer"); err != nil {
 			a.fail(w, err)
 			return
 		}
 	case "hangup":
-		if err := a.press(r.Context(), a.cfg.btnHangup); err != nil {
+		if err := a.callCommand(r.Context(), a.cfg.btnHangup, "cancel"); err != nil {
 			a.fail(w, err)
 			return
 		}
 	case "reject":
-		if err := a.press(r.Context(), a.cfg.btnReject); err != nil {
+		if err := a.callCommand(r.Context(), a.cfg.btnReject, "cancel"); err != nil {
 			a.fail(w, err)
 			return
 		}
@@ -350,6 +629,15 @@ func (a *app) fail(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 }
 
+// callCommand prefers the doorbell ISAPI path: the Home Assistant add-on errors
+// on this unit when answering or hanging up.
+func (a *app) callCommand(ctx context.Context, fallbackEntity, cmd string) error {
+	if a.bell != nil {
+		return a.bell.callSignal(ctx, cmd)
+	}
+	return a.press(ctx, fallbackEntity)
+}
+
 func (a *app) press(ctx context.Context, entity string) error {
 	return a.callService(ctx, "button", "press", entity, nil)
 }
@@ -359,13 +647,50 @@ func (a *app) openDoor(ctx context.Context) error {
 		return err
 	}
 	time.AfterFunc(a.cfg.openPulse, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if err := a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err != nil {
+		if err := a.relayOff(ctx); err != nil {
 			a.log.Error("relay pulse", "err", err)
 		}
 	})
 	return nil
+}
+
+// relayOff insists on closing the relay: a single failed call would leave the
+// door unlocked until somebody notices.
+func (a *app) relayOff(ctx context.Context) error {
+	var err error
+	for attempt := range relayOffAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
+		if err = a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err == nil {
+			return nil
+		}
+		a.log.Error("relay turn off failed", "attempt", attempt+1, "err", err)
+	}
+	return err
+}
+
+// reconcileRelay closes the relay if a restart happened inside a pulse window,
+// which would otherwise keep the door unlocked for good.
+func (a *app) reconcileRelay(ctx context.Context) {
+	state, err := a.haGet(ctx, a.cfg.relay)
+	if err != nil {
+		a.log.Warn("relay reconcile skipped", "err", err)
+		return
+	}
+	if state.State != "on" {
+		return
+	}
+	a.log.Warn("relay was on at startup, closing it")
+	if err := a.relayOff(ctx); err != nil {
+		a.log.Error("relay reconcile", "err", err)
+	}
 }
 
 func (a *app) callService(ctx context.Context, domain, service, entity string, extra map[string]any) error {
@@ -434,6 +759,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	go func() {
+		reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		a.reconcileRelay(reconcileCtx)
+	}()
 
 	go func() {
 		log.Info("listening", "addr", cfg.listen, "stream", cfg.stream, "version", version)
