@@ -45,7 +45,13 @@ unnecessary, and publishing HA itself is not an option.
 | POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
 | GET | `/api/snapshot.jpg` | basic or bearer | still frame |
-| GET/POST | `/go2rtc/*` | basic or bearer | go2rtc media (HLS, WebSocket) |
+| GET | `/go2rtc/api/stream.m3u8` | basic or bearer | HLS playlist for a configured stream |
+| GET | `/go2rtc/api/hls/playlist.m3u8` | basic or bearer | HLS media playlist |
+| GET | `/go2rtc/api/hls/segment.ts` | basic or bearer | HLS segment |
+
+Only those three go2rtc paths are proxied, with a sanitised query: `src` has to
+name the configured stream or one declared in `DEVICES`. The rest of the go2rtc
+API, `/api/config` included, stays private.
 
 ## Configuration
 
@@ -61,12 +67,17 @@ Environment based. See `deploy/portero.conf.example`.
 | `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state and audio |
 | `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
 | `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
-| `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth for the web page |
+| `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
 | `ENTITY_CAMERA` | `camera.192_168_1_114` | camera entity |
 | `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | fallback call sensor |
 | `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | door relay |
 
-The door relay is pulsed: on for 700 ms, then off.
+The door relay is pulsed: on for 700 ms, then off. The turn off is retried, and
+a relay found on at startup is closed, so a restart inside the pulse window
+cannot leave the door unlocked.
+
+The service refuses to start without `AUTH_PASS` when `LISTEN` is not a loopback
+address, so a missing password cannot publish the door opener.
 
 ## Public exposure
 

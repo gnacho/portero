@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -29,6 +30,10 @@ import (
 var embeddedWeb embed.FS
 
 var version = "dev"
+
+// relayOffAttempts is how many times the relay turn off is retried before
+// giving up and logging the failure.
+const relayOffAttempts = 3
 
 type config struct {
 	listen     string
@@ -125,10 +130,31 @@ type app struct {
 	media   *httputil.ReverseProxy
 	bell    *doorbellClient
 	devices []Device
-	hub     *stateHub
+	streams map[string]bool
+
+	errMu      sync.Mutex
+	lastErrors string
+	hub        *stateHub
+}
+
+// listensOnLoopback reports whether the address only accepts local clients.
+// An empty host (":8098") binds every interface, so it is not loopback.
+func listensOnLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func newApp(cfg config, log *slog.Logger) (*app, error) {
+	if cfg.authPass == "" && !listensOnLoopback(cfg.listen) {
+		return nil, fmt.Errorf("AUTH_PASS is required to listen on %q, which is not loopback", cfg.listen)
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
@@ -202,7 +228,16 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		return nil, err
 	}
 	a.devices = devices
-	log.Info("devices", "count", len(devices))
+	a.streams = map[string]bool{}
+	if cfg.stream != "" {
+		a.streams[cfg.stream] = true
+	}
+	for _, d := range devices {
+		if d.Stream != "" {
+			a.streams[d.Stream] = true
+		}
+	}
+	log.Info("devices", "count", len(devices), "streams", len(a.streams))
 
 	if cfg.doorURL != "" && cfg.doorUser != "" && cfg.doorPass != "" {
 		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
@@ -234,8 +269,7 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.Handle("GET /api/snapshot.jpg", a.snap)
-	mux.Handle("GET /go2rtc/", a.media)
-	mux.Handle("POST /go2rtc/", a.media)
+	mux.HandleFunc("GET /go2rtc/", a.handleMedia)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			page, err := fs.ReadFile(web, "index.html")
@@ -256,7 +290,7 @@ func (a *app) handler() http.Handler {
 
 func (a *app) withAuth(next http.Handler) http.Handler {
 	if a.cfg.authPass == "" {
-		a.log.Warn("AUTH_PASS is empty, serving without authentication")
+		a.log.Warn("AUTH_PASS is empty, serving the loopback address without authentication")
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +405,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	go fetch(a.cfg.camera, &camera)
 	go fetch(a.cfg.relay, &relay)
 	wg.Wait()
+	a.logStateErrors(errs)
 
 	return stateResponse{
 		Call:      call.State,
@@ -380,6 +415,60 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
+}
+
+// mediaPaths are the only go2rtc paths the clients need through the tunnel.
+// Everything else, and /api/config above all, stays private.
+var mediaPaths = map[string][]string{
+	"/api/stream.m3u8":       {"src"},
+	"/api/hls/playlist.m3u8": {"id"},
+	"/api/hls/segment.ts":    {"id", "n"},
+}
+
+// handleMedia proxies the HLS paths to go2rtc with a sanitised query: an
+// unknown path is a 404 and src has to name a configured stream.
+func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/go2rtc")
+	allowed, ok := mediaPaths[path]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	in := r.URL.Query()
+	out := url.Values{}
+	for _, key := range allowed {
+		if value := in.Get(key); value != "" {
+			out.Set(key, value)
+		}
+	}
+	if _, needsSrc := out["src"]; !needsSrc && path == "/api/stream.m3u8" {
+		out.Set("src", a.cfg.stream)
+	}
+	if src := out.Get("src"); src != "" && !a.streams[src] {
+		a.log.Warn("media proxy rejected an unknown stream", "src", src)
+		http.NotFound(w, r)
+		return
+	}
+	r.URL.RawQuery = out.Encode()
+	a.media.ServeHTTP(w, r)
+}
+
+// logStateErrors logs the broken sources once per change: the state is polled
+// every second, so logging each poll would flood the journal.
+func (a *app) logStateErrors(errs []string) {
+	current := strings.Join(errs, " | ")
+	a.errMu.Lock()
+	previous := a.lastErrors
+	a.lastErrors = current
+	a.errMu.Unlock()
+	if current == previous {
+		return
+	}
+	if current == "" {
+		a.log.Info("state sources recovered")
+		return
+	}
+	a.log.Error("state sources failing", "count", len(errs), "errors", current)
 }
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
@@ -558,13 +647,50 @@ func (a *app) openDoor(ctx context.Context) error {
 		return err
 	}
 	time.AfterFunc(a.cfg.openPulse, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if err := a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err != nil {
+		if err := a.relayOff(ctx); err != nil {
 			a.log.Error("relay pulse", "err", err)
 		}
 	})
 	return nil
+}
+
+// relayOff insists on closing the relay: a single failed call would leave the
+// door unlocked until somebody notices.
+func (a *app) relayOff(ctx context.Context) error {
+	var err error
+	for attempt := range relayOffAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
+		if err = a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err == nil {
+			return nil
+		}
+		a.log.Error("relay turn off failed", "attempt", attempt+1, "err", err)
+	}
+	return err
+}
+
+// reconcileRelay closes the relay if a restart happened inside a pulse window,
+// which would otherwise keep the door unlocked for good.
+func (a *app) reconcileRelay(ctx context.Context) {
+	state, err := a.haGet(ctx, a.cfg.relay)
+	if err != nil {
+		a.log.Warn("relay reconcile skipped", "err", err)
+		return
+	}
+	if state.State != "on" {
+		return
+	}
+	a.log.Warn("relay was on at startup, closing it")
+	if err := a.relayOff(ctx); err != nil {
+		a.log.Error("relay reconcile", "err", err)
+	}
 }
 
 func (a *app) callService(ctx context.Context, domain, service, entity string, extra map[string]any) error {
@@ -633,6 +759,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	go func() {
+		reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		a.reconcileRelay(reconcileCtx)
+	}()
 
 	go func() {
 		log.Info("listening", "addr", cfg.listen, "stream", cfg.stream, "version", version)

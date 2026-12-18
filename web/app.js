@@ -12,6 +12,7 @@ const openLabel = $("openLabel");
 const meta = $("meta");
 const player = $("player");
 const resumeBtn = $("resume");
+const alertBox = $("alert");
 
 let pc = null;
 let paused = false;
@@ -26,6 +27,28 @@ let armed = false;
 let armedTimer = null;
 
 const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
+
+// showErrors surfaces what /api/state reports as broken, so a bad token or an
+// unreachable doorbell is visible instead of silently showing "unknown".
+function showErrors(list) {
+  const errors = Array.isArray(list) ? list : [];
+  if (errors.length === 0) {
+    alertBox.hidden = true;
+    alertBox.textContent = "";
+    return;
+  }
+  alertBox.hidden = false;
+  alertBox.textContent = "";
+  const title = document.createElement("strong");
+  title.textContent = errors.length === 1 ? "Hay un problema" : `Hay ${errors.length} problemas`;
+  const items = document.createElement("ul");
+  for (const error of errors) {
+    const item = document.createElement("li");
+    item.textContent = error;
+    items.appendChild(item);
+  }
+  alertBox.append(title, items);
+}
 
 function ensureAudio() {
   if (!audioCtx) {
@@ -185,6 +208,7 @@ async function refreshState() {
     if (!res.ok) throw new Error("state " + res.status);
     const data = await res.json();
     lastState = data;
+    showErrors(data.errors);
     const call = (data.call || "").toLowerCase();
     const isRing = !IDLE_STATES.has(call);
     const wasActive = prevCall !== null && !IDLE_STATES.has(prevCall);
@@ -213,6 +237,7 @@ async function refreshState() {
   } catch (err) {
     setStatus("HA sin respuesta", "down");
     meta.textContent = "Portero · sin conexión con Home Assistant";
+    showErrors(["No se pudo consultar el estado: " + (err.message || err)]);
   }
 }
 
@@ -324,7 +349,9 @@ $("reconnect").addEventListener("click", () => {
 document.addEventListener("pointerdown", () => ensureAudio(), { once: true });
 
 document.addEventListener("keydown", (event) => {
-  if (event.target.tagName === "INPUT") return;
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  const target = event.target;
+  if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
   const map = { a: "answer", h: "hangup", r: "reject", o: "open" };
   const action = map[event.key.toLowerCase()];
   if (!action) return;

@@ -4,6 +4,7 @@ HA_TOKEN=
 GO2RTC_URL=http://192.168.1.244:1984
 STREAM=hikvision-doorbell
 AUTH_USER=nacho
+# Required unless LISTEN is a loopback address.
 AUTH_PASS=
 ENTITY_CAMERA=camera.192_168_1_114
 ENTITY_CALL_STATE=sensor.videoportero_call_state_2
