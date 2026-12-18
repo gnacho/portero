@@ -31,6 +31,10 @@ var embeddedWeb embed.FS
 
 var version = "dev"
 
+// relayOffAttempts is how many times the relay turn off is retried before
+// giving up and logging the failure.
+const relayOffAttempts = 3
+
 type config struct {
 	listen     string
 	haURL      string
@@ -621,13 +625,50 @@ func (a *app) openDoor(ctx context.Context) error {
 		return err
 	}
 	time.AfterFunc(a.cfg.openPulse, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if err := a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err != nil {
+		if err := a.relayOff(ctx); err != nil {
 			a.log.Error("relay pulse", "err", err)
 		}
 	})
 	return nil
+}
+
+// relayOff insists on closing the relay: a single failed call would leave the
+// door unlocked until somebody notices.
+func (a *app) relayOff(ctx context.Context) error {
+	var err error
+	for attempt := range relayOffAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
+		if err = a.callService(ctx, "switch", "turn_off", a.cfg.relay, nil); err == nil {
+			return nil
+		}
+		a.log.Error("relay turn off failed", "attempt", attempt+1, "err", err)
+	}
+	return err
+}
+
+// reconcileRelay closes the relay if a restart happened inside a pulse window,
+// which would otherwise keep the door unlocked for good.
+func (a *app) reconcileRelay(ctx context.Context) {
+	state, err := a.haGet(ctx, a.cfg.relay)
+	if err != nil {
+		a.log.Warn("relay reconcile skipped", "err", err)
+		return
+	}
+	if state.State != "on" {
+		return
+	}
+	a.log.Warn("relay was on at startup, closing it")
+	if err := a.relayOff(ctx); err != nil {
+		a.log.Error("relay reconcile", "err", err)
+	}
 }
 
 func (a *app) callService(ctx context.Context, domain, service, entity string, extra map[string]any) error {
@@ -696,6 +737,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	go func() {
+		reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		a.reconcileRelay(reconcileCtx)
+	}()
 
 	go func() {
 		log.Info("listening", "addr", cfg.listen, "stream", cfg.stream, "version", version)

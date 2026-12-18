@@ -283,3 +283,77 @@ func TestNewAppRequiresAuthOutsideLoopback(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayOffRetriesUntilHomeAssistantAnswers(t *testing.T) {
+	var calls int
+	ha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls < 2 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintln(w, "[]")
+	}))
+	defer ha.Close()
+
+	a := &app{
+		cfg:    config{haURL: ha.URL, relay: "switch.relay", pollTimout: 2 * time.Second},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client: ha.Client(),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.relayOff(ctx); err != nil {
+		t.Fatalf("relayOff() = %v, want nil after a retry", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+}
+
+func TestReconcileRelayClosesAnOpenRelay(t *testing.T) {
+	var turnedOff bool
+	ha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet:
+			fmt.Fprintln(w, `{"entity_id":"switch.relay","state":"on"}`)
+		case r.URL.Path == "/api/services/switch/turn_off":
+			turnedOff = true
+			fmt.Fprintln(w, "[]")
+		default:
+			http.Error(w, "unexpected call", http.StatusTeapot)
+		}
+	}))
+	defer ha.Close()
+
+	a := &app{
+		cfg:    config{haURL: ha.URL, relay: "switch.relay", pollTimout: 2 * time.Second},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client: ha.Client(),
+	}
+	a.reconcileRelay(context.Background())
+	if !turnedOff {
+		t.Fatal("an open relay was left open at startup")
+	}
+}
+
+func TestReconcileRelayLeavesAClosedRelayAlone(t *testing.T) {
+	var services int
+	ha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			services++
+		}
+		fmt.Fprintln(w, `{"entity_id":"switch.relay","state":"off"}`)
+	}))
+	defer ha.Close()
+
+	a := &app{
+		cfg:    config{haURL: ha.URL, relay: "switch.relay", pollTimout: 2 * time.Second},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client: ha.Client(),
+	}
+	a.reconcileRelay(context.Background())
+	if services != 0 {
+		t.Fatalf("called %d services on a closed relay, want 0", services)
+	}
+}
