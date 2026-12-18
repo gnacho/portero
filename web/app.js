@@ -349,7 +349,9 @@ $("reconnect").addEventListener("click", () => {
 document.addEventListener("pointerdown", () => ensureAudio(), { once: true });
 
 document.addEventListener("keydown", (event) => {
-  if (event.target.tagName === "INPUT") return;
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  const target = event.target;
+  if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
   const map = { a: "answer", h: "hangup", r: "reject", o: "open" };
   const action = map[event.key.toLowerCase()];
   if (!action) return;
