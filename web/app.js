@@ -25,6 +25,12 @@ let retryTimer = null;
 let lastState = null;
 let armed = false;
 let armedTimer = null;
+let fallbackTimer = null;
+let transport = "webrtc";
+// webrtcBroken is set once the TCP fallback has been needed: go2rtc only offers
+// LAN candidates on UDP 8555, so outside the LAN WebRTC never connects and
+// retrying it first would cost six seconds of black frame on every reconnect.
+let webrtcBroken = false;
 
 const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
 
@@ -121,18 +127,47 @@ function waitIce(conn, timeout = 2500) {
   });
 }
 
-async function connect() {
-  clearTimeout(retryTimer);
-  paused = false;
-  resumeBtn.hidden = true;
-  video.poster = "";
+function clearVideo() {
+  clearTimeout(fallbackTimer);
   if (pc) {
     pc.close();
     pc = null;
   }
   video.srcObject = null;
+  if (video.getAttribute("src")) {
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
+// playOverTcp uses the progressive fMP4 endpoint of go2rtc, which carries video
+// and audio over the same HTTP connection as the page, so it works through the
+// tunnel where WebRTC cannot negotiate a route.
+function playOverTcp(reason) {
+  if (paused) return;
+  clearVideo();
+  transport = "mp4";
+  webrtcBroken = true;
+  video.src = "/go2rtc/api/stream.mp4?ts=" + Date.now();
+  video.play().catch(() => showNote("Pulsa el vídeo para iniciar la reproducción"));
+  setStatus("En vivo", "live");
+  showNote(reason || (video.muted ? "Vídeo por TCP. Pulsa el altavoz para oír." : ""));
+}
+
+async function connect() {
+  clearTimeout(retryTimer);
+  paused = false;
+  resumeBtn.hidden = true;
+  video.poster = "";
+  clearVideo();
   setStatus("Conectando", "idle");
   showNote("Conectando al videoportero");
+
+  if (webrtcBroken) {
+    playOverTcp();
+    return;
+  }
+  transport = "webrtc";
 
   try {
     pc = new RTCPeerConnection({ iceServers: [] });
@@ -148,9 +183,14 @@ async function connect() {
       if (!pc) return;
       if (pc.connectionState === "connected") {
         retry = 0;
+        clearTimeout(fallbackTimer);
         setStatus("En vivo", "live");
         showNote(video.muted ? "Vídeo en vivo. Pulsa el altavoz para oír." : "");
       } else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
+        if (transport === "webrtc") {
+          playOverTcp("WebRTC no conecta, vídeo por TCP");
+          return;
+        }
         scheduleRetry();
       }
     };
@@ -167,8 +207,19 @@ async function connect() {
     if (!res.ok) throw new Error("stream " + res.status);
     const answer = await res.text();
     await pc.setRemoteDescription({ type: "answer", sdp: answer });
+
+    clearTimeout(fallbackTimer);
+    fallbackTimer = setTimeout(() => {
+      if (!paused && transport === "webrtc" && (!pc || pc.connectionState !== "connected")) {
+        playOverTcp("WebRTC no conecta, vídeo por TCP");
+      }
+    }, 6000);
   } catch (err) {
     console.error(err);
+    if (transport === "webrtc" && !paused) {
+      playOverTcp("WebRTC no conecta, vídeo por TCP");
+      return;
+    }
     scheduleRetry(err);
   }
 }
@@ -177,11 +228,7 @@ function stopStream(reason) {
   paused = true;
   clearTimeout(retryTimer);
   retry = 0;
-  if (pc) {
-    pc.close();
-    pc = null;
-  }
-  video.srcObject = null;
+  clearVideo();
   video.poster = "/api/snapshot.jpg?ts=" + Date.now();
   resumeBtn.hidden = false;
   setStatus("En pausa", "idle");
@@ -190,10 +237,7 @@ function stopStream(reason) {
 
 function scheduleRetry(err) {
   if (paused) return;
-  if (pc) {
-    pc.close();
-    pc = null;
-  }
+  clearVideo();
   setStatus("Sin vídeo", "down");
   showNote(err ? "No se pudo abrir el vídeo. Reintentando…" : "Conexión perdida. Reintentando…");
   const delay = [1000, 2000, 5000, 10000][Math.min(retry, 3)];
@@ -223,7 +267,8 @@ async function refreshState() {
       stopStream("Llamada terminada");
     } else if (data.online) {
       stopRing();
-      setStatus(video.srcObject ? "En vivo" : "Conectando", video.srcObject ? "live" : "idle");
+      const playing = Boolean(video.srcObject) || Boolean(video.getAttribute("src"));
+      setStatus(playing ? "En vivo" : "Conectando", playing ? "live" : "idle");
     } else {
       setStatus("HA sin respuesta", "down");
     }
@@ -337,12 +382,23 @@ video.addEventListener("click", () => {
   if (video.paused) video.play().catch(() => {});
 });
 
+// The progressive stream has no connection state of its own: if go2rtc closes it
+// or the request fails, the element reports it here.
+for (const event of ["error", "ended"]) {
+  video.addEventListener(event, () => {
+    if (transport === "mp4" && !paused) scheduleRetry();
+  });
+}
+
 resumeBtn.addEventListener("click", () => {
+  // Back on the LAN WebRTC may work again, so a manual resume tries it first.
+  webrtcBroken = false;
   connect();
 });
 
 $("reconnect").addEventListener("click", () => {
   retry = 0;
+  webrtcBroken = false;
   connect();
 });
 

@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -421,6 +422,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 // Everything else, and /api/config above all, stays private.
 var mediaPaths = map[string][]string{
 	"/api/stream.m3u8":       {"src"},
+	"/api/stream.mp4":        {"src"},
 	"/api/hls/playlist.m3u8": {"id"},
 	"/api/hls/segment.ts":    {"id", "n"},
 }
@@ -441,7 +443,9 @@ func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
 			out.Set(key, value)
 		}
 	}
-	if _, needsSrc := out["src"]; !needsSrc && path == "/api/stream.m3u8" {
+	// The page asks for the stream without naming it, so the configured one is
+	// the default for the entry points. The HLS sub-requests carry an id instead.
+	if _, given := out["src"]; !given && slices.Contains(allowed, "src") {
 		out.Set("src", a.cfg.stream)
 	}
 	if src := out.Get("src"); src != "" && !a.streams[src] {
