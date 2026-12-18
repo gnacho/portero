@@ -212,6 +212,7 @@ func TestMediaProxyAllowsOnlyTheMediaPaths(t *testing.T) {
 	defer upstream.Close()
 
 	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
 		go2rtcURL:  upstream.URL,
 		stream:     "s1",
 		devicesRaw: `[{"id":"portero","kind":"doorbell","stream":"s1"},{"id":"jardin","stream":"s2"}]`,
@@ -254,6 +255,30 @@ func TestMediaProxyAllowsOnlyTheMediaPaths(t *testing.T) {
 			}
 			if gotPath != tc.wantPath || gotQuery != tc.wantQuery {
 				t.Fatalf("upstream got %q?%q, want %q?%q", gotPath, gotQuery, tc.wantPath, tc.wantQuery)
+			}
+		})
+	}
+}
+
+func TestNewAppRequiresAuthOutsideLoopback(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cases := map[string]bool{
+		":8098":            false,
+		"0.0.0.0:8098":     false,
+		"192.168.1.5:8098": false,
+		"[::]:8098":        false,
+		"127.0.0.1:8098":   true,
+		"localhost:8098":   true,
+		"[::1]:8098":       true,
+	}
+	for listen, wantOK := range cases {
+		t.Run(listen, func(t *testing.T) {
+			_, err := newApp(config{listen: listen, go2rtcURL: "http://127.0.0.1:1984", stream: "s1"}, log)
+			if wantOK && err != nil {
+				t.Fatalf("loopback bind rejected: %v", err)
+			}
+			if !wantOK && err == nil {
+				t.Fatal("public bind accepted without AUTH_PASS")
 			}
 		})
 	}

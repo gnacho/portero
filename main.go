@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -129,7 +130,24 @@ type app struct {
 	hub     *stateHub
 }
 
+// listensOnLoopback reports whether the address only accepts local clients.
+// An empty host (":8098") binds every interface, so it is not loopback.
+func listensOnLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func newApp(cfg config, log *slog.Logger) (*app, error) {
+	if cfg.authPass == "" && !listensOnLoopback(cfg.listen) {
+		return nil, fmt.Errorf("AUTH_PASS is required to listen on %q, which is not loopback", cfg.listen)
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
@@ -265,7 +283,7 @@ func (a *app) handler() http.Handler {
 
 func (a *app) withAuth(next http.Handler) http.Handler {
 	if a.cfg.authPass == "" {
-		a.log.Warn("AUTH_PASS is empty, serving without authentication")
+		a.log.Warn("AUTH_PASS is empty, serving the loopback address without authentication")
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
