@@ -242,6 +242,18 @@ func TestMediaProxyAllowsOnlyTheMediaPaths(t *testing.T) {
 			wantCode: http.StatusOK, wantPath: "/api/stream.m3u8", wantQuery: "src=s2",
 		},
 		{
+			name: "progressive mp4 defaults to the configured stream", target: "/go2rtc/api/stream.mp4",
+			wantCode: http.StatusOK, wantPath: "/api/stream.mp4", wantQuery: "src=s1",
+		},
+		{
+			name: "progressive mp4 drops extra parameters", target: "/go2rtc/api/stream.mp4?src=s2&mp4=flac&ts=7",
+			wantCode: http.StatusOK, wantPath: "/api/stream.mp4", wantQuery: "src=s2",
+		},
+		{
+			name: "progressive mp4 rejects an unknown stream", target: "/go2rtc/api/stream.mp4?src=s9",
+			wantCode: http.StatusNotFound,
+		},
+		{
 			name: "segment keeps only id and n", target: "/go2rtc/api/hls/segment.ts?id=abc&n=3&src=rtsp://evil/x",
 			wantCode: http.StatusOK, wantPath: "/api/hls/segment.ts", wantQuery: "id=abc&n=3",
 		},

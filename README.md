@@ -46,12 +46,24 @@ unnecessary, and publishing HA itself is not an option.
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
 | GET | `/api/snapshot.jpg` | basic or bearer | still frame |
 | GET | `/go2rtc/api/stream.m3u8` | basic or bearer | HLS playlist for a configured stream |
+| GET | `/go2rtc/api/stream.mp4` | basic or bearer | progressive fMP4 of a configured stream |
 | GET | `/go2rtc/api/hls/playlist.m3u8` | basic or bearer | HLS media playlist |
 | GET | `/go2rtc/api/hls/segment.ts` | basic or bearer | HLS segment |
 
-Only those three go2rtc paths are proxied, with a sanitised query: `src` has to
+Only those four go2rtc paths are proxied, with a sanitised query: `src` has to
 name the configured stream or one declared in `DEVICES`. The rest of the go2rtc
-API, `/api/config` included, stays private.
+API, `/api/config` included, stays private. The entry points default to the
+configured stream when `src` is missing, so the page never has to name it.
+
+### Video transport
+
+The page tries WHEP first, which gives the lowest latency on the LAN. go2rtc
+only offers host candidates on UDP 8555, so outside the LAN the negotiation
+cannot complete. After six seconds without a connection, or on a failure, the
+page falls back to the progressive fMP4 endpoint, which carries video and audio
+over the same HTTP connection as the page and therefore works through the
+tunnel. A manual reconnect tries WHEP again, in case the browser is back on the
+LAN.
 
 ## Configuration
 
