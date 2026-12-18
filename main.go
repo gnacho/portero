@@ -125,6 +125,7 @@ type app struct {
 	media   *httputil.ReverseProxy
 	bell    *doorbellClient
 	devices []Device
+	streams map[string]bool
 	hub     *stateHub
 }
 
@@ -202,7 +203,16 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		return nil, err
 	}
 	a.devices = devices
-	log.Info("devices", "count", len(devices))
+	a.streams = map[string]bool{}
+	if cfg.stream != "" {
+		a.streams[cfg.stream] = true
+	}
+	for _, d := range devices {
+		if d.Stream != "" {
+			a.streams[d.Stream] = true
+		}
+	}
+	log.Info("devices", "count", len(devices), "streams", len(a.streams))
 
 	if cfg.doorURL != "" && cfg.doorUser != "" && cfg.doorPass != "" {
 		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
@@ -234,8 +244,7 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.Handle("GET /api/snapshot.jpg", a.snap)
-	mux.Handle("GET /go2rtc/", a.media)
-	mux.Handle("POST /go2rtc/", a.media)
+	mux.HandleFunc("GET /go2rtc/", a.handleMedia)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			page, err := fs.ReadFile(web, "index.html")
@@ -380,6 +389,42 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
+}
+
+// mediaPaths are the only go2rtc paths the clients need through the tunnel.
+// Everything else, and /api/config above all, stays private.
+var mediaPaths = map[string][]string{
+	"/api/stream.m3u8":       {"src"},
+	"/api/hls/playlist.m3u8": {"id"},
+	"/api/hls/segment.ts":    {"id", "n"},
+}
+
+// handleMedia proxies the HLS paths to go2rtc with a sanitised query: an
+// unknown path is a 404 and src has to name a configured stream.
+func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/go2rtc")
+	allowed, ok := mediaPaths[path]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	in := r.URL.Query()
+	out := url.Values{}
+	for _, key := range allowed {
+		if value := in.Get(key); value != "" {
+			out.Set(key, value)
+		}
+	}
+	if _, needsSrc := out["src"]; !needsSrc && path == "/api/stream.m3u8" {
+		out.Set("src", a.cfg.stream)
+	}
+	if src := out.Get("src"); src != "" && !a.streams[src] {
+		a.log.Warn("media proxy rejected an unknown stream", "src", src)
+		http.NotFound(w, r)
+		return
+	}
+	r.URL.RawQuery = out.Encode()
+	a.media.ServeHTTP(w, r)
 }
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {

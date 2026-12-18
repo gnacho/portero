@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -199,5 +200,61 @@ func TestParseDevicesRejects(t *testing.T) {
 	}
 	if _, err := parseDevices(`[{"id":"a"}]`, "", ""); err == nil {
 		t.Fatal("device without camera or stream accepted")
+	}
+}
+
+func TestMediaProxyAllowsOnlyTheMediaPaths(t *testing.T) {
+	var gotPath, gotQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		fmt.Fprintln(w, "ok")
+	}))
+	defer upstream.Close()
+
+	a, err := newApp(config{
+		go2rtcURL:  upstream.URL,
+		stream:     "s1",
+		devicesRaw: `[{"id":"portero","kind":"doorbell","stream":"s1"},{"id":"jardin","stream":"s2"}]`,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		target    string
+		wantCode  int
+		wantPath  string
+		wantQuery string
+	}{
+		{name: "config is private", target: "/go2rtc/api/config", wantCode: http.StatusNotFound},
+		{name: "streams api is private", target: "/go2rtc/api/streams?src=s1", wantCode: http.StatusNotFound},
+		{name: "unknown stream", target: "/go2rtc/api/stream.m3u8?src=rtsp://evil/x", wantCode: http.StatusNotFound},
+		{
+			name: "default stream", target: "/go2rtc/api/stream.m3u8",
+			wantCode: http.StatusOK, wantPath: "/api/stream.m3u8", wantQuery: "src=s1",
+		},
+		{
+			name: "second device stream", target: "/go2rtc/api/stream.m3u8?src=s2",
+			wantCode: http.StatusOK, wantPath: "/api/stream.m3u8", wantQuery: "src=s2",
+		},
+		{
+			name: "segment keeps only id and n", target: "/go2rtc/api/hls/segment.ts?id=abc&n=3&src=rtsp://evil/x",
+			wantCode: http.StatusOK, wantPath: "/api/hls/segment.ts", wantQuery: "id=abc&n=3",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPath, gotQuery = "", ""
+			rec := httptest.NewRecorder()
+			a.handleMedia(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+			if gotPath != tc.wantPath || gotQuery != tc.wantQuery {
+				t.Fatalf("upstream got %q?%q, want %q?%q", gotPath, gotQuery, tc.wantPath, tc.wantQuery)
+			}
+		})
 	}
 }
