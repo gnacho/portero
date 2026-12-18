@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -355,5 +357,26 @@ func TestReconcileRelayLeavesAClosedRelayAlone(t *testing.T) {
 	a.reconcileRelay(context.Background())
 	if services != 0 {
 		t.Fatalf("called %d services on a closed relay, want 0", services)
+	}
+}
+
+func TestLogStateErrorsOnlyOnChange(t *testing.T) {
+	var buf bytes.Buffer
+	a := &app{log: slog.New(slog.NewTextHandler(&buf, nil))}
+
+	a.logStateErrors([]string{"ha switch.relay: 401 Unauthorized"})
+	a.logStateErrors([]string{"ha switch.relay: 401 Unauthorized"})
+	a.logStateErrors([]string{"ha switch.relay: 401 Unauthorized"})
+	if got := strings.Count(buf.String(), "state sources failing"); got != 1 {
+		t.Fatalf("logged the same failure %d times, want 1", got)
+	}
+
+	a.logStateErrors(nil)
+	if !strings.Contains(buf.String(), "state sources recovered") {
+		t.Fatal("recovery was not logged")
+	}
+	a.logStateErrors(nil)
+	if got := strings.Count(buf.String(), "state sources recovered"); got != 1 {
+		t.Fatalf("logged the recovery %d times, want 1", got)
 	}
 }

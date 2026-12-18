@@ -131,7 +131,10 @@ type app struct {
 	bell    *doorbellClient
 	devices []Device
 	streams map[string]bool
-	hub     *stateHub
+
+	errMu      sync.Mutex
+	lastErrors string
+	hub        *stateHub
 }
 
 // listensOnLoopback reports whether the address only accepts local clients.
@@ -402,6 +405,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	go fetch(a.cfg.camera, &camera)
 	go fetch(a.cfg.relay, &relay)
 	wg.Wait()
+	a.logStateErrors(errs)
 
 	return stateResponse{
 		Call:      call.State,
@@ -447,6 +451,24 @@ func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL.RawQuery = out.Encode()
 	a.media.ServeHTTP(w, r)
+}
+
+// logStateErrors logs the broken sources once per change: the state is polled
+// every second, so logging each poll would flood the journal.
+func (a *app) logStateErrors(errs []string) {
+	current := strings.Join(errs, " | ")
+	a.errMu.Lock()
+	previous := a.lastErrors
+	a.lastErrors = current
+	a.errMu.Unlock()
+	if current == previous {
+		return
+	}
+	if current == "" {
+		a.log.Info("state sources recovered")
+		return
+	}
+	a.log.Error("state sources failing", "count", len(errs), "errors", current)
 }
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {

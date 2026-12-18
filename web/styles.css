@@ -127,6 +127,22 @@ html, body {
 
 .tool[aria-pressed="true"] { color: var(--green); border-color: var(--green); }
 
+.alert {
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(224, 160, 58, .45);
+  background: rgba(224, 160, 58, .12);
+  color: var(--text);
+  font-size: .85rem;
+  line-height: 1.35;
+}
+
+.alert ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+}
+
 .player-note {
   position: absolute;
   left: 10px;
