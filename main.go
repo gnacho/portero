@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -64,6 +65,10 @@ type config struct {
 	btnReject  string
 	openPulse  time.Duration
 	pollTimout time.Duration
+	proxies    []*net.IPNet
+	authLimit  int
+	authWindow time.Duration
+	authBlock  time.Duration
 }
 
 func env(key, fallback string) string {
@@ -90,6 +95,9 @@ func loadConfig() (config, error) {
 		doorURL:    strings.TrimRight(env("DOORBELL_URL", ""), "/"),
 		devicesRaw: os.Getenv("DEVICES"),
 		talkMax:    120 * time.Second,
+		authLimit:  10,
+		authWindow: 5 * time.Minute,
+		authBlock:  15 * time.Minute,
 		doorUser:   os.Getenv("DOORBELL_USER"),
 		doorPass:   os.Getenv("DOORBELL_PASS"),
 		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
@@ -121,6 +129,15 @@ func loadConfig() (config, error) {
 	if _, err := url.Parse(c.go2rtcURL); err != nil {
 		return c, fmt.Errorf("bad GO2RTC_URL: %w", err)
 	}
+	// Everything public arrives through a reverse proxy, so without this the
+	// client address is the proxy for every request and blocking one guesser
+	// would block everybody. Unset means trust nobody and use the connection
+	// address, which is correct for a LAN-only deployment.
+	proxies, err := parseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return c, fmt.Errorf("bad TRUSTED_PROXIES: %w", err)
+	}
+	c.proxies = proxies
 	return c, nil
 }
 
@@ -142,6 +159,7 @@ type app struct {
 	snap    *httputil.ReverseProxy
 	media   *httputil.ReverseProxy
 	bell    *doorbellClient
+	guard   *authGuard
 	devices []Device
 	streams map[string]bool
 
@@ -292,6 +310,11 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		log.Info("call status from Home Assistant", "entity", cfg.callState)
 	}
 
+	a.guard = newAuthGuard(log, cfg.proxies, cfg.authLimit, cfg.authWindow, cfg.authBlock)
+	if len(cfg.proxies) > 0 {
+		log.Info("trusting forwarded client addresses", "proxies", len(cfg.proxies))
+	}
+
 	a.hub = newStateHub(log, a.fetchState, time.Second)
 	return a, nil
 }
@@ -344,11 +367,19 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		client := a.guard.clientIP(r)
+		if blocked, left := a.guard.blocked(client); blocked {
+			w.Header().Set("Retry-After", strconv.Itoa(int(left.Seconds())+1))
+			http.Error(w, "too many failed logins", http.StatusTooManyRequests)
+			return
+		}
 		if a.authorized(r) {
+			a.guard.succeed(client)
 			w.Header().Set("Cache-Control", "no-store")
 			next.ServeHTTP(w, r)
 			return
 		}
+		a.guard.fail(client, r.URL.Path)
 		w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
