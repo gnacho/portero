@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -190,12 +191,13 @@ func TestFetchStateParksARejectedToken(t *testing.T) {
 	}))
 	defer ha.Close()
 
+	var logged bytes.Buffer
 	a := &app{
 		cfg: config{
 			haURL: ha.URL, haToken: "stale", relay: "switch.relay",
 			camera: "camera.door", pollTimout: 2 * time.Second,
 		},
-		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		log:    slog.New(slog.NewTextHandler(&logged, nil)),
 		client: ha.Client(),
 		bell:   newDoorbellClient(dev.URL, "admin", "secret"),
 	}
@@ -206,6 +208,9 @@ func TestFetchStateParksARejectedToken(t *testing.T) {
 	}
 	if first.HAAuth != "unauthorized" {
 		t.Fatalf("ha_auth = %q, want unauthorized", first.HAAuth)
+	}
+	if len(first.Errors) != 0 {
+		t.Fatalf("errors = %v, want none even on the first poll", first.Errors)
 	}
 
 	// The second poll must not ask again: that is the whole point, one 401 per
@@ -225,6 +230,16 @@ func TestFetchStateParksARejectedToken(t *testing.T) {
 	}
 	if second.Call != "idle" || !second.Online {
 		t.Fatalf("call = %q online = %v, want idle and true: the doorbell still answers", second.Call, second.Online)
+	}
+
+	// The park used to read as a recovery, because errors[] emptied out on the
+	// poll that stopped asking.
+	out := logged.String()
+	if strings.Contains(out, "recovered") {
+		t.Fatalf("log claims a recovery, nothing recovered:\n%s", out)
+	}
+	if n := strings.Count(out, "parking it"); n != 1 {
+		t.Fatalf("park logged %d times, want 1:\n%s", n, out)
 	}
 }
 
