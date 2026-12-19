@@ -34,25 +34,36 @@ let webrtcBroken = false;
 
 const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
 
-// showErrors surfaces what /api/state reports as broken, so a bad token or an
-// unreachable doorbell is visible instead of silently showing "unknown".
-function showErrors(list) {
-  const errors = Array.isArray(list) ? list : [];
-  if (errors.length === 0) {
+// showErrors surfaces what /api/state reports as broken, so an unreachable
+// doorbell is visible instead of silently showing "unknown". A rejected Home
+// Assistant token gets its own sentence: the status code alone tells nobody
+// what to do, and the door and the call status no longer depend on it.
+function showErrors(state) {
+  const errors = Array.isArray(state.errors) ? state.errors : [];
+  const unauthorized = state.ha_auth === "unauthorized";
+  if (errors.length === 0 && !unauthorized) {
     alertBox.hidden = true;
     alertBox.textContent = "";
     return;
   }
   alertBox.hidden = false;
   alertBox.textContent = "";
-  const title = document.createElement("strong");
-  title.textContent = errors.length === 1 ? "Hay un problema" : `Hay ${errors.length} problemas`;
   const items = document.createElement("ul");
+  if (unauthorized) {
+    const item = document.createElement("li");
+    item.textContent =
+      "Home Assistant rechaza el token: hay que renovarlo. Solo afecta a las " +
+      "miniaturas de las otras cámaras; el portero y la puerta funcionan.";
+    items.appendChild(item);
+  }
   for (const error of errors) {
     const item = document.createElement("li");
     item.textContent = error;
     items.appendChild(item);
   }
+  const count = items.childElementCount;
+  const title = document.createElement("strong");
+  title.textContent = count === 1 ? "Hay un problema" : `Hay ${count} problemas`;
   alertBox.append(title, items);
 }
 
@@ -252,7 +263,7 @@ async function refreshState() {
     if (!res.ok) throw new Error("state " + res.status);
     const data = await res.json();
     lastState = data;
-    showErrors(data.errors);
+    showErrors(data);
     const call = (data.call || "").toLowerCase();
     const isRing = !IDLE_STATES.has(call);
     const wasActive = prevCall !== null && !IDLE_STATES.has(prevCall);
@@ -270,19 +281,19 @@ async function refreshState() {
       const playing = Boolean(video.srcObject) || Boolean(video.getAttribute("src"));
       setStatus(playing ? "En vivo" : "Conectando", playing ? "live" : "idle");
     } else {
-      setStatus("HA sin respuesta", "down");
+      setStatus("Sin respuesta", "down");
     }
     prevCall = call;
     const stamp = new Date(data.updated_at || Date.now());
-    meta.textContent = `Portero · ${data.online ? "HA ok" : "HA error"} · ${stamp.toLocaleTimeString("es-ES")}`;
+    meta.textContent = `Portero · ${data.online ? "ok" : "sin respuesta"} · ${stamp.toLocaleTimeString("es-ES")}`;
     if (openBtn.dataset.pending === "1") {
       openBtn.dataset.pending = "0";
       openBtn.disabled = false;
     }
   } catch (err) {
-    setStatus("HA sin respuesta", "down");
+    setStatus("Sin respuesta", "down");
     meta.textContent = "Portero · sin conexión con Home Assistant";
-    showErrors(["No se pudo consultar el estado: " + (err.message || err)]);
+    showErrors({ errors: ["No se pudo consultar el estado: " + (err.message || err)] });
   }
 }
 
