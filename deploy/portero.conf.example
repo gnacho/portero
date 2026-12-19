@@ -1,12 +1,18 @@
 LISTEN=:8098
-HA_URL=http://192.168.1.244:8123
+HA_URL=http://192.0.2.10:8123
 HA_TOKEN=
-GO2RTC_URL=http://192.168.1.244:1984
+GO2RTC_URL=http://192.0.2.10:1984
 STREAM=hikvision-doorbell
-AUTH_USER=nacho
+# The doorbell itself: with these set, the call status, answering and opening
+# the door all go straight to the device and need no Home Assistant token.
+DOORBELL_URL=http://192.0.2.20
+DOORBELL_USER=admin
+DOORBELL_PASS=
+
+AUTH_USER=user
 # Required unless LISTEN is a loopback address.
 AUTH_PASS=
-ENTITY_CAMERA=camera.192_168_1_114
+ENTITY_CAMERA=camera.doorbell
 ENTITY_CALL_STATE=sensor.videoportero_call_state_2
 ENTITY_RELAY=switch.videoportero_door_1_relay
 ENTITY_BUTTON_ANSWER=button.videoportero_answer_call

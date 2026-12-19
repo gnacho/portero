@@ -73,10 +73,10 @@ Environment based. See `deploy/portero.conf.example`.
 |---|---|---|
 | `LISTEN` | `:8098` | listen address |
 | `HA_URL` | `http://127.0.0.1:8123` | Home Assistant base URL |
-| `HA_TOKEN` / `HA_TOKEN_FILE` | required | long-lived access token |
+| `HA_TOKEN` / `HA_TOKEN_FILE` | required without `DOORBELL_URL` | long-lived access token |
 | `GO2RTC_URL` | `http://127.0.0.1:1984` | go2rtc base URL |
 | `STREAM` | `hikvision-doorbell` | go2rtc stream name |
-| `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state and audio |
+| `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state, audio, answering and door opening |
 | `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
 | `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
 | `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
@@ -84,9 +84,13 @@ Environment based. See `deploy/portero.conf.example`.
 | `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | fallback call sensor |
 | `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | door relay |
 
-The door relay is pulsed: on for 700 ms, then off. The turn off is retried, and
-a relay found on at startup is closed, so a restart inside the pulse window
-cannot leave the door unlocked.
+With a doorbell configured, the door is opened on the device itself
+(`PUT /ISAPI/AccessControl/RemoteControl/door/1`), which owns the unlock window.
+Nothing else is needed, and a restart cannot leave the door unlocked.
+
+Without one, the Home Assistant relay is pulsed instead: on for 700 ms, then
+off. The turn off is retried, and a relay found on at startup is closed, so a
+restart inside the pulse window cannot leave the door unlocked.
 
 The service refuses to start without `AUTH_PASS` when `LISTEN` is not a loopback
 address, so a missing password cannot publish the door opener.
@@ -100,7 +104,7 @@ without opening router ports:
 Internet -> <domain> (edge Caddy, Let's Encrypt)
   -> 127.0.0.1:8280 (frps)
   -> frpc-portero.service on the LAN proxy host
-  -> 192.168.1.226:8098
+  -> <lan-host>:8098
 ```
 
 Two gotchas found in production:
@@ -130,4 +134,6 @@ screen, video, actions and microphone over one HTTPS connection.
 
 ## License
 
-TBD until the repository is published.
+[AGPL-3.0](LICENSE), the same license as the Android client. If you run a
+modified version of this server for other people, they are entitled to its
+source.
