@@ -34,6 +34,33 @@ let webrtcBroken = false;
 
 const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
 
+// Which call states each button means something in. The device accepts answer
+// and cancel over an idle doorbell and happily returns statusCode 1, so without
+// this the page confirms calls that never happened. Abrir is missing on purpose:
+// opening for someone who already rang off is a real thing to want.
+const ACTION_STATES = {
+  answer: new Set(["ringing"]),
+  reject: new Set(["ringing"]),
+  hangup: new Set(["ringing", "onCall"]),
+};
+
+const callButtons = Array.from(document.querySelectorAll("[data-action]"))
+  .filter((button) => button.dataset.action in ACTION_STATES);
+
+// applyCallState enables only the buttons that can do something right now. Call
+// state comes from /api/state, which is polled every second, so this is never
+// more than a second behind the gate.
+function applyCallState(call) {
+  const state = (call || "").toLowerCase();
+  for (const button of callButtons) {
+    const allowed = ACTION_STATES[button.dataset.action];
+    const usable = Array.from(allowed).some((s) => s.toLowerCase() === state);
+    button.disabled = !usable;
+    button.setAttribute("aria-disabled", String(!usable));
+  }
+}
+applyCallState("idle");
+
 // showErrors surfaces what /api/state reports as broken, so an unreachable
 // doorbell is visible instead of silently showing "unknown". A rejected Home
 // Assistant token gets its own sentence: the status code alone tells nobody
@@ -265,6 +292,7 @@ async function refreshState() {
     lastState = data;
     showErrors(data);
     const call = (data.call || "").toLowerCase();
+    applyCallState(call);
     const isRing = !IDLE_STATES.has(call);
     const wasActive = prevCall !== null && !IDLE_STATES.has(prevCall);
     ringing.hidden = !isRing;
@@ -291,8 +319,13 @@ async function refreshState() {
       openBtn.disabled = false;
     }
   } catch (err) {
+    // The fetch that failed is the one to this service, not to Home Assistant:
+    // the container may be restarting, the tunnel may be down, the phone may
+    // have lost its link. Naming Home Assistant sent people to look at a
+    // machine that was working.
     setStatus("Sin respuesta", "down");
-    meta.textContent = "Portero · sin conexión con Home Assistant";
+    meta.textContent = "Portero · sin conexión con el servidor";
+    applyCallState("idle");
     showErrors({ errors: ["No se pudo consultar el estado: " + (err.message || err)] });
   }
 }
@@ -320,7 +353,11 @@ async function act(action, button) {
     showNote("No se pudo ejecutar: " + err.message);
   } finally {
     setTimeout(() => {
-      button.disabled = false;
+      if (button.dataset.action in ACTION_STATES) {
+        applyCallState(lastState ? lastState.call : "idle");
+      } else {
+        button.disabled = false;
+      }
     }, 400);
   }
 }
@@ -427,7 +464,9 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   const button = document.querySelector(`[data-action="${action}"]`);
-  if (button) act(action, button);
+  // The shortcut has to respect the same rule as the tap: a key must not do
+  // what the button it mirrors refuses to do.
+  if (button && !button.disabled) act(action, button);
 });
 
 document.addEventListener("visibilitychange", () => {

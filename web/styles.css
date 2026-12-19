@@ -198,7 +198,11 @@ html, body {
 }
 
 .act:active { transform: scale(.985); }
-.act:disabled { opacity: .55; cursor: progress; }
+/* Disabled now means the action does not apply to the current call state, not
+   that something is in flight, so the cursor says so and hover stays quiet. */
+.act:disabled { opacity: .4; cursor: not-allowed; }
+.act:disabled:hover { background: var(--panel); }
+.act:disabled:active { transform: none; }
 
 .act-answer { border-color: rgba(47, 191, 113, .45); }
 .act-answer .ico { color: var(--green); }
