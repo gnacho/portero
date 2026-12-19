@@ -168,7 +168,30 @@ function setStatus(text, tone) {
   statusEl.dataset.tone = tone;
 }
 
+// One element carries two unrelated things: what the video is doing, and what
+// the last action did. They used to collide, and the collision always went the
+// wrong way: press Abrir, read "Puerta abierta", and the next event from the
+// stream replaced it with a remark about the transport. Standing at the door
+// that is not cosmetic, because you cannot tell whether the pulse went through,
+// and the next thing you do is press it again.
+//
+// So an answer to something the user just did outranks a remark about the
+// stream, for as long as it takes to read it.
+const ANSWER_HOLD_MS = 4000;
+let answerUntil = 0;
+
 function showNote(text) {
+  if (Date.now() < answerUntil) return;
+  writeNote(text);
+}
+
+// showAnswer is for the result of an action: it wins, and it holds.
+function showAnswer(text) {
+  answerUntil = text ? Date.now() + ANSWER_HOLD_MS : 0;
+  writeNote(text);
+}
+
+function writeNote(text) {
   if (!text) {
     note.hidden = true;
     note.textContent = "";
@@ -381,7 +404,7 @@ async function act(action, button) {
       failure.fromServer = true;
       throw failure;
     }
-    showNote(messageFor(action));
+    showAnswer(messageFor(action));
     if (action === "hangup") {
       ringCooldown = Date.now() + 8000;
       stopRing();
@@ -392,7 +415,7 @@ async function act(action, button) {
     // A failed fetch is this page not reaching the service at all, which is a
     // different thing from the service reporting a failure, and "Failed to
     // fetch" is not a sentence anybody can act on.
-    showNote(err.fromServer ? err.message : "Sin conexión con el servidor. Inténtalo otra vez.");
+    showAnswer(err.fromServer ? err.message : "Sin conexión con el servidor. Inténtalo otra vez.");
   } finally {
     setTimeout(() => {
       if (button.dataset.action in ACTION_STATES) {
@@ -429,12 +452,12 @@ function armOpen() {
   armed = true;
   openBtn.dataset.armed = "true";
   openLabel.textContent = "Confirmar";
-  showNote("Pulsa otra vez para abrir la puerta");
+  showAnswer("Pulsa otra vez para abrir la puerta");
   armedTimer = setTimeout(() => {
     armed = false;
     openBtn.dataset.armed = "false";
     openLabel.textContent = "Abrir";
-    showNote("");
+    showAnswer("");
   }, 3000);
 }
 
