@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -339,5 +341,132 @@ func TestEnvFallsBackOnBlanks(t *testing.T) {
 	}
 	if got := env("PORTERO_TEST_ENV_MISSING", "fallback"); got != "fallback" {
 		t.Fatalf("missing env = %q, want the fallback", got)
+	}
+}
+
+// Go's errors name the address and path that failed. Handed to the browser,
+// that told the caller about the inside of the deployment and told the person
+// at the door nothing: "dial tcp 127.0.0.1:8123: connect: connection refused"
+// does not say whether the door opened.
+func TestActionFailuresSayWhatHappenedWithoutNamingTheInside(t *testing.T) {
+	// A Home Assistant that is not there at all, which is the case measured in
+	// the browser: the address in the error was the real one.
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	addr := dead.URL
+	dead.Close()
+
+	var journal strings.Builder
+	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		haURL:      addr,
+		go2rtcURL:  addr,
+		stream:     "s1",
+		btnAnswer:  "button.answer",
+		relay:      "switch.relay",
+		openPulse:  10 * time.Millisecond,
+		pollTimout: 2 * time.Second,
+	}, slog.New(slog.NewTextHandler(&journal, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := postAction(t, a, "answer")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{addr, "dial tcp", "connection refused", "/api/services"} {
+		if strings.Contains(body["error"], leak) {
+			t.Errorf("the answer leaks %q: %q", leak, body["error"])
+		}
+	}
+	if body["error"] == "" {
+		t.Error("the answer says nothing at all")
+	}
+	if body["code"] != "unreachable" {
+		t.Errorf("code = %q, want a stable name for the cause", body["code"])
+	}
+	// And the detail is not lost, it is in the one place it helps.
+	if !strings.Contains(journal.String(), "dial tcp") {
+		t.Errorf("journal = %q, want the full error", journal.String())
+	}
+}
+
+func TestFailureClassification(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"busy channel is the device answering correctly", errChannelBusy, http.StatusConflict, "channel_busy"},
+		{"a rejected token is ours to fix", errHAUnauthorized, http.StatusBadGateway, "ha_unauthorized"},
+		{"a deadline is not the same as unreachable", context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout"},
+		{"anything else", errors.New("boom"), http.StatusBadGateway, "unreachable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, code, msg := describeFailure(tc.err)
+			if status != tc.status || code != tc.code {
+				t.Errorf("got %d/%s, want %d/%s", status, code, tc.status, tc.code)
+			}
+			if msg == "" {
+				t.Error("no message for the person reading it")
+			}
+			if strings.Contains(msg, tc.err.Error()) && tc.err != errChannelBusy {
+				t.Errorf("message repeats the raw error: %q", msg)
+			}
+		})
+	}
+}
+
+// The state poll hands its errors to the page, and they had the address and the
+// entity of every failing source in them. Summarising them must not change what
+// online means: it counts broken sources against sources asked, so folding three
+// identical failures into one sentence for the reader cannot fold the count too.
+func TestStateErrorsAreSummarisedWithoutChangingOnline(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	addr := dead.URL
+	dead.Close()
+
+	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		haURL:      addr,
+		haToken:    "t",
+		go2rtcURL:  addr,
+		stream:     "s1",
+		camera:     "camera.door",
+		relay:      "switch.relay",
+		callState:  "sensor.call",
+		pollTimout: 500 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	a.handleState(rec, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	var res struct {
+		Online bool     `json:"online"`
+		Errors []string `json:"errors"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Online {
+		t.Error("online = true with every source broken")
+	}
+	if len(res.Errors) != 1 {
+		t.Errorf("errors = %v, want the three broken sources said once", res.Errors)
+	}
+	for _, leak := range []string{addr, "dial tcp", "camera.door", "switch.relay", "sensor.call"} {
+		for _, got := range res.Errors {
+			if strings.Contains(got, leak) {
+				t.Errorf("the page would be shown %q, which names %q", got, leak)
+			}
+		}
 	}
 }

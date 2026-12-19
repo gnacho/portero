@@ -542,6 +542,10 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		camera.State, relay.State = unreachable, unreachable
 	}
 	wg.Wait()
+	// The journal gets the errors as they are, with the address and entity that
+	// failed. The caller gets what it can act on, which is not the same thing:
+	// three copies of "dial tcp 127.0.0.1:8123" named this deployment's inside
+	// and told nobody anything.
 	a.logStateErrors(errs)
 
 	polled := tasks - refused
@@ -551,7 +555,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		Relay:     relay.State,
 		Online:    polled > 0 && len(errs) < polled,
 		UpdatedAt: time.Now().UTC(),
-		Errors:    errs,
+		Errors:    summariseErrors(errs),
 	}
 	// A distinct condition, not a line in errors[]: the page can ask for a new
 	// token instead of showing a raw 401 nobody can act on from there.
@@ -684,6 +688,40 @@ func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL.RawQuery = out.Encode()
 	a.media.ServeHTTP(w, r)
+}
+
+// summariseErrors replaces each raw failure with the sentence for its cause,
+// keeping the order and dropping repeats: three sources behind the same broken
+// connection are one piece of news, not three.
+func summariseErrors(errs []string) []string {
+	if len(errs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(errs))
+	seen := make(map[string]bool, len(errs))
+	for _, raw := range errs {
+		_, _, msg := describeFailure(classifyRawError(raw))
+		if seen[msg] {
+			continue
+		}
+		seen[msg] = true
+		out = append(out, msg)
+	}
+	return out
+}
+
+// classifyRawError recovers the cause from a message that has already been
+// flattened into a string. The poll collects errors as text, from goroutines
+// that have long returned, so there is no error value left to inspect.
+func classifyRawError(raw string) error {
+	switch {
+	case strings.Contains(raw, errHAUnauthorized.Error()):
+		return errHAUnauthorized
+	case strings.Contains(raw, "context deadline exceeded"), strings.Contains(raw, "Client.Timeout"):
+		return context.DeadlineExceeded
+	default:
+		return errors.New(raw)
+	}
 }
 
 // logStateErrors logs the broken sources once per change: the state is polled
@@ -820,12 +858,15 @@ func (a *app) handleTalk(w http.ResponseWriter, r *http.Request) {
 		// 502 told the caller this service could not reach the doorbell, which
 		// reads as a fault nobody can act on.
 		if errors.Is(err, errChannelBusy) {
+			// Not an error of ours, so it is logged as what it is. The wording
+			// comes from the same place as every other failure: one answer per
+			// cause, whichever endpoint hit it.
 			a.log.Info("talk refused, the audio channel is in use")
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "audio channel in use"})
-			return
+		} else {
+			a.log.Error("talk", "err", err)
 		}
-		a.log.Error("talk", "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		status, code, msg := describeFailure(err)
+		writeJSON(w, status, map[string]string{"error": msg, "code": code})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"result": "ok"})
@@ -871,7 +912,38 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) fail(w http.ResponseWriter, err error) {
 	a.log.Error("action", "err", err)
-	writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	status, code, msg := describeFailure(err)
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+// describeFailure turns a failure into the three things a caller needs and
+// nothing else: whose problem it is, a stable name for it, and a sentence a
+// person standing at the door can act on.
+//
+// What it deliberately leaves out is err.Error(). Go's errors name the address
+// and path that failed, which told the caller about the inside of the
+// deployment and told the person reading the page nothing: "dial tcp
+// 127.0.0.1:8123: connect: connection refused" does not say whether the door
+// opened. The full error still goes to the journal, which is where it is
+// useful and where it already went.
+func describeFailure(err error) (status int, code, message string) {
+	switch {
+	case errors.Is(err, errChannelBusy):
+		// The device answered, promptly and correctly. Not our fault, and the
+		// caller can do something about it: wait, or tell the other person.
+		return http.StatusConflict, "channel_busy", "Ya hay alguien hablando por el portero"
+	case errors.Is(err, errHAUnauthorized):
+		return http.StatusBadGateway, "ha_unauthorized", "El servidor no tiene permiso en Home Assistant. Revisa su token."
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), isTimeout(err):
+		return http.StatusGatewayTimeout, "timeout", "El portero ha tardado demasiado en responder"
+	default:
+		return http.StatusBadGateway, "unreachable", "No se ha podido contactar con el portero"
+	}
+}
+
+func isTimeout(err error) bool {
+	var t interface{ Timeout() bool }
+	return errors.As(err, &t) && t.Timeout()
 }
 
 // callCommand prefers the doorbell ISAPI path: the Home Assistant add-on errors
