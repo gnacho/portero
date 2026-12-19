@@ -268,7 +268,8 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			r.Out.Host = mediaTarget.Host
 			stripCallerCredentials(r)
 		},
-		Transport: transport,
+		Transport:      transport,
+		ModifyResponse: rewriteMediaRedirect(log),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			log.Error("media proxy", "err", err)
 			http.Error(w, "media unavailable", http.StatusBadGateway)
@@ -574,6 +575,43 @@ var mediaPaths = map[string][]string{
 	"/api/stream.mp4":        {"src"},
 	"/api/hls/playlist.m3u8": {"id"},
 	"/api/hls/segment.ts":    {"id", "n"},
+}
+
+// errRedirectNotAllowed is a redirect to somewhere the tunnel does not reach.
+// Handing it to the browser would send it off to a path that answers 404 at
+// best, and go2rtc's private API at worst.
+var errRedirectNotAllowed = errors.New("media redirect outside the allowed paths")
+
+// rewriteMediaRedirect puts the /go2rtc prefix back on a redirect from
+// go2rtc. It answers stream.mp4 with a redirect to HLS for Safari, and the
+// Location it sends is a path of its own namespace: unchanged, the browser
+// asks this service for /api/stream.m3u8, which it does not serve, and the
+// video element stops there. An iPhone away from home saw nothing at all.
+//
+// The target is checked rather than trusted: only the paths already public
+// through the tunnel are rewritten, so a redirect cannot become a way into
+// /api/config.
+func rewriteMediaRedirect(log *slog.Logger) func(*http.Response) error {
+	return func(res *http.Response) error {
+		location := res.Header.Get("Location")
+		if res.StatusCode < 300 || res.StatusCode >= 400 || location == "" {
+			return nil
+		}
+		target, err := url.Parse(location)
+		if err != nil {
+			log.Error("media proxy got an unparseable redirect", "err", err)
+			return errRedirectNotAllowed
+		}
+		if _, ok := mediaPaths[target.Path]; !ok {
+			log.Warn("media proxy refused a redirect", "path", target.Path)
+			return errRedirectNotAllowed
+		}
+		// Relative to this service, whatever go2rtc used: its own host is not
+		// reachable from where the browser is, and must never be suggested.
+		next := url.URL{Path: "/go2rtc" + target.Path, RawQuery: target.RawQuery}
+		res.Header.Set("Location", next.String())
+		return nil
+	}
 }
 
 // handleMedia proxies the HLS paths to go2rtc with a sanitised query: an
