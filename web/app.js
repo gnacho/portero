@@ -374,7 +374,12 @@ async function act(action, button) {
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || res.status);
+      // The server answers with a sentence meant for whoever is reading it, so
+      // it is shown as it is. Prefixing produced "No se pudo ejecutar: No se ha
+      // podido contactar con el portero".
+      const failure = new Error(body.error || `El servidor ha respondido ${res.status}`);
+      failure.fromServer = true;
+      throw failure;
     }
     showNote(messageFor(action));
     if (action === "hangup") {
@@ -384,7 +389,10 @@ async function act(action, button) {
     }
   } catch (err) {
     console.error(err);
-    showNote("No se pudo ejecutar: " + err.message);
+    // A failed fetch is this page not reaching the service at all, which is a
+    // different thing from the service reporting a failure, and "Failed to
+    // fetch" is not a sentence anybody can act on.
+    showNote(err.fromServer ? err.message : "Sin conexión con el servidor. Inténtalo otra vez.");
   } finally {
     setTimeout(() => {
       if (button.dataset.action in ACTION_STATES) {
