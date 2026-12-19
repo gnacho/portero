@@ -735,6 +735,15 @@ func (a *app) handleTalk(w http.ResponseWriter, r *http.Request) {
 
 	limit := int64(a.cfg.talkMax.Seconds()) * talkBytesPerSecond
 	if err := a.bell.talk(ctx, io.LimitReader(r.Body, limit)); err != nil {
+		// A held channel is a conflict, not a breakage: the device answered,
+		// promptly and correctly, that someone else is talking. Reporting it as
+		// 502 told the caller this service could not reach the doorbell, which
+		// reads as a fault nobody can act on.
+		if errors.Is(err, errChannelBusy) {
+			a.log.Info("talk refused, the audio channel is in use")
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "audio channel in use"})
+			return
+		}
 		a.log.Error("talk", "err", err)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
