@@ -266,3 +266,67 @@ func TestHAAuthStateLetsTheTokenBackInAfterTheWait(t *testing.T) {
 		t.Fatal("allowed() = false after accept(), want true")
 	}
 }
+
+func TestDoorbellCallSignal(t *testing.T) {
+	var method, path, body string
+	dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+		method, path = r.Method, r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+		fmt.Fprint(w, `{"statusCode":1,"statusString":"OK","subStatusCode":"ok"}`)
+	})
+	defer dev.Close()
+
+	bell := newDoorbellClient(dev.URL, "admin", "secret")
+	if err := bell.callSignal(context.Background(), "answer"); err != nil {
+		t.Fatalf("callSignal() = %v, want nil", err)
+	}
+	if method != http.MethodPut {
+		t.Errorf("method = %s, want PUT", method)
+	}
+	if want := "/ISAPI/VideoIntercom/callSignal"; path != want {
+		t.Errorf("path = %s, want %s", path, want)
+	}
+	if want := `{"CallSignal":{"cmdType":"answer"}}`; body != want {
+		t.Errorf("body = %s, want %s", body, want)
+	}
+}
+
+// The shapes below are what the real DS-KV6113-WPE1(C) on FW V3.7.0 build
+// 250929 returns, captured with no call in progress. It rejects with an HTTP
+// error here rather than 200 plus an error document, but the door endpoint does
+// the latter, so neither signal is checked on its own.
+func TestDoorbellCallSignalRejections(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"unknown command", http.StatusBadRequest,
+			`{"statusCode":6,"statusString":"InvalidContent","subStatusCode":"badJsonContent","errorMsg":"cmdType"}`},
+		// No "notSupport" in this one on purpose: the old substring check
+		// looked for exactly that word and waved everything else through.
+		{"error document with 200", http.StatusOK,
+			`{"statusCode":4,"statusString":"Invalid Operation","subStatusCode":"invalidOperation"}`},
+		{"no status at all", http.StatusOK, `{"CallSignal":{"cmdType":"answer"}}`},
+		{"not even json", http.StatusOK, `<html>410 Gone</html>`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			defer dev.Close()
+
+			bell := newDoorbellClient(dev.URL, "admin", "secret")
+			err := bell.callSignal(context.Background(), "answer")
+			if err == nil {
+				t.Fatalf("callSignal() = nil, want an error for %s", tc.body)
+			}
+			if !strings.Contains(err.Error(), "callSignal answer") {
+				t.Errorf("error does not name the command: %v", err)
+			}
+		})
+	}
+}

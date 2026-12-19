@@ -93,6 +93,9 @@ func normaliseCall(raw string) string {
 	}
 }
 
+// isapiStatusOK is the statusCode the device returns when it accepts a command.
+const isapiStatusOK = 1
+
 // talkSampleRate is G.711 µ-law, 8 kHz mono: one byte per sample.
 const talkSampleRate = 8000
 
@@ -214,10 +217,34 @@ func (d *doorbellClient) callSignal(ctx context.Context, cmd string) error {
 	defer res.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("callSignal %s: %s", cmd, res.Status)
+		return fmt.Errorf("callSignal %s: %s: %s", cmd, res.Status, strings.TrimSpace(string(payload)))
 	}
-	if !bytes.Contains(payload, []byte(`"statusCode"`)) || bytes.Contains(payload, []byte("notSupport")) {
-		return fmt.Errorf("callSignal %s: rejected: %s", cmd, strings.TrimSpace(string(payload)))
+	if err := isapiAccepted(payload); err != nil {
+		return fmt.Errorf("callSignal %s: %w", cmd, err)
+	}
+	return nil
+}
+
+// isapiAccepted reports whether a JSON ISAPI response is an acceptance. The
+// device answers statusCode 1 with statusString OK when it takes a command, and
+// this unit rejects with an HTTP error on the callSignal endpoint, but it does
+// answer 200 with an error document on the door endpoint, so the status code
+// alone is not something to rely on.
+func isapiAccepted(payload []byte) error {
+	var res struct {
+		StatusCode   *int   `json:"statusCode"`
+		StatusString string `json:"statusString"`
+		SubStatus    string `json:"subStatusCode"`
+		ErrorMsg     string `json:"errorMsg"`
+	}
+	if err := json.Unmarshal(payload, &res); err != nil {
+		return fmt.Errorf("unreadable response: %s", strings.TrimSpace(string(payload)))
+	}
+	if res.StatusCode == nil {
+		return fmt.Errorf("response carries no status: %s", strings.TrimSpace(string(payload)))
+	}
+	if *res.StatusCode != isapiStatusOK || !strings.EqualFold(res.StatusString, "OK") {
+		return fmt.Errorf("rejected: %s", strings.TrimSpace(string(payload)))
 	}
 	return nil
 }
