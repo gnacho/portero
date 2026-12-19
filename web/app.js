@@ -27,10 +27,36 @@ let armed = false;
 let armedTimer = null;
 let fallbackTimer = null;
 let transport = "webrtc";
+// How long to wait for WebRTC before falling back. On the LAN it reaches
+// "connected" in 0.32 s, measured, so this is an eightfold margin. It cannot be
+// replaced by iceConnectionState === "failed": the browser takes longer than
+// this to declare failure, and the doorbell is ringing meanwhile.
+const FALLBACK_MS = 2500;
+
 // webrtcBroken is set once the TCP fallback has been needed: go2rtc only offers
 // LAN candidates on UDP 8555, so outside the LAN WebRTC never connects and
-// retrying it first would cost six seconds of black frame on every reconnect.
-let webrtcBroken = false;
+// retrying it first would cost the wait again on every reconnect. Remembered
+// for the tab, so a reload on the same network goes straight to TCP; coming
+// back onto the LAN later starts clean, and both reconnect buttons clear it on
+// purpose for the case of walking in the door.
+let webrtcBroken = readFlag("webrtcBroken");
+
+function readFlag(key) {
+  try {
+    return sessionStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeFlag(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, "1");
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Private mode, or storage disabled. The flag is an optimisation.
+  }
+}
 // What to say once the progressive stream actually plays.
 let tcpNote = "";
 
@@ -188,6 +214,7 @@ function playOverTcp(reason) {
   clearVideo();
   transport = "mp4";
   webrtcBroken = true;
+  writeFlag("webrtcBroken", true);
   tcpNote = reason || (video.muted ? "Vídeo por TCP. Pulsa el altavoz para oír." : "");
   video.src = "/go2rtc/api/stream.mp4?ts=" + Date.now();
   video.play().catch(() => showNote("Pulsa el vídeo para iniciar la reproducción"));
@@ -258,7 +285,7 @@ async function connect() {
       if (!paused && transport === "webrtc" && (!pc || pc.connectionState !== "connected")) {
         playOverTcp("WebRTC no conecta, vídeo por TCP");
       }
-    }, 6000);
+    }, FALLBACK_MS);
   } catch (err) {
     console.error(err);
     if (transport === "webrtc" && !paused) {
@@ -456,12 +483,14 @@ for (const event of ["error", "ended"]) {
 resumeBtn.addEventListener("click", () => {
   // Back on the LAN WebRTC may work again, so a manual resume tries it first.
   webrtcBroken = false;
+  writeFlag("webrtcBroken", false);
   connect();
 });
 
 $("reconnect").addEventListener("click", () => {
   retry = 0;
   webrtcBroken = false;
+  writeFlag("webrtcBroken", false);
   connect();
 });
 
