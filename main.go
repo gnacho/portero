@@ -426,6 +426,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		wg                  sync.WaitGroup
 		call, camera, relay haState
 		errs                = make([]string, 0, 3)
+		refused             int
 		mu                  sync.Mutex
 	)
 	fetch := func(entity string, dst *haState) {
@@ -434,6 +435,14 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
+			// A refused token is reported once, as a condition, and not as a
+			// failing source: counting it in errors[] made the next poll, which
+			// no longer asks, look like a recovery.
+			if errors.Is(err, errHAUnauthorized) {
+				refused++
+				dst.State = "unauthorized"
+				return
+			}
 			errs = append(errs, err.Error())
 			dst.State = "unknown"
 			return
@@ -450,7 +459,8 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		unreachable = "unauthorized"
 	}
 	// Only the sources actually in use are polled, so "online" means the ones
-	// we asked, not a fixed three.
+	// we asked, not a fixed three. A poll refused for the credential is not
+	// counted either: it never reached a source.
 	tasks := 0
 	if a.bell != nil || useHA {
 		tasks++
@@ -491,19 +501,18 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	wg.Wait()
 	a.logStateErrors(errs)
 
+	polled := tasks - refused
 	res := stateResponse{
 		Call:      call.State,
 		Camera:    camera.State,
 		Relay:     relay.State,
-		Online:    tasks > 0 && len(errs) < tasks,
+		Online:    polled > 0 && len(errs) < polled,
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
 	// A distinct condition, not a line in errors[]: the page can ask for a new
 	// token instead of showing a raw 401 nobody can act on from there.
-	if rejected || slices.ContainsFunc(errs, func(e string) bool {
-		return strings.Contains(e, errHAUnauthorized.Error())
-	}) {
+	if rejected || refused > 0 {
 		res.HAAuth = "unauthorized"
 	}
 	return res
