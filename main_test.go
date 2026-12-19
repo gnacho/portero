@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log/slog"
@@ -608,5 +609,158 @@ func TestMediaProxyRewritesGo2rtcRedirects(t *testing.T) {
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200 when go2rtc serves the stream", res.StatusCode)
+	}
+}
+
+// go2rtc's API is unauthenticated by default, and /api/config hands out the
+// doorbell's admin password to anyone on the LAN. Closing that means giving it
+// credentials, and this service has to carry its own: it runs on another
+// machine, so it is not covered by go2rtc's exemption for local requests.
+func TestUpstreamReceivesOurCredentialsAndNeverTheCallers(t *testing.T) {
+	type seen struct {
+		path string
+		auth string
+		user string
+		pass string
+		ok   bool
+	}
+	got := make(chan seen, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		got <- seen{r.URL.Path, r.Header.Get("Authorization"), user, pass, ok}
+		if strings.HasSuffix(r.URL.Path, ".jpeg") {
+			w.Header().Set("Content-Type", "image/jpeg")
+		}
+		fmt.Fprintln(w, "ok")
+	}))
+	defer upstream.Close()
+
+	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		go2rtcURL:  upstream.URL,
+		go2rtcUser: "portero",
+		go2rtcPass: "la-de-go2rtc",
+		stream:     "s1",
+		authUser:   "nacho",
+		authPass:   "secret",
+		tokens:     []string{"tok-a"},
+		pollTimout: 2 * time.Second,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	for _, target := range []string{"/api/snapshot.jpg", "/go2rtc/api/stream.mp4"} {
+		t.Run(target, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, srv.URL+target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The caller logs in here, with credentials that are not go2rtc's.
+			req.SetBasicAuth("nacho", "secret")
+			req.AddCookie(&http.Cookie{Name: "session", Value: "abc"})
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", res.StatusCode)
+			}
+			select {
+			case s := <-got:
+				if !s.ok {
+					t.Fatalf("upstream got no credentials at all for %s: %q", s.path, s.auth)
+				}
+				if s.user != "portero" || s.pass != "la-de-go2rtc" {
+					t.Errorf("upstream got %q, want our own configured credentials", s.user)
+				}
+				if strings.Contains(s.auth, base64.StdEncoding.EncodeToString([]byte("nacho:secret"))) {
+					t.Error("the caller's password reached go2rtc")
+				}
+			default:
+				t.Fatal("upstream was never asked")
+			}
+		})
+	}
+
+	// Unset means no header, which is what an unauthenticated go2rtc expects.
+	plain, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		go2rtcURL:  upstream.URL,
+		stream:     "s1",
+		pollTimout: 2 * time.Second,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainSrv := httptest.NewServer(plain.handler())
+	defer plainSrv.Close()
+	res, err := http.Get(plainSrv.URL + "/api/snapshot.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	select {
+	case s := <-got:
+		if s.auth != "" {
+			t.Errorf("Authorization = %q, want none when no credentials are configured", s.auth)
+		}
+	default:
+		t.Fatal("upstream was never asked")
+	}
+}
+
+// A 401 from go2rtc is this service being misconfigured, not the caller being
+// logged out. Passed on, the browser opens a login box for an account that does
+// not exist, on this service's domain, and the real cause stays invisible.
+func TestUpstreamAuthFailureDoesNotReachTheBrowser(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="go2rtc"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer upstream.Close()
+
+	var journal strings.Builder
+	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		go2rtcURL:  upstream.URL,
+		go2rtcUser: "portero",
+		go2rtcPass: "la-equivocada",
+		stream:     "s1",
+		pollTimout: 2 * time.Second,
+	}, slog.New(slog.NewTextHandler(&journal, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	for _, target := range []string{"/api/snapshot.jpg", "/go2rtc/api/stream.mp4"} {
+		res, err := http.Get(srv.URL + target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadGateway {
+			t.Errorf("%s: status = %d, want 502", target, res.StatusCode)
+		}
+		if got := res.Header.Get("WWW-Authenticate"); got != "" {
+			t.Errorf("%s: WWW-Authenticate = %q, want none: the browser would ask for a password", target, got)
+		}
+		if strings.Contains(string(body), "la-equivocada") {
+			t.Errorf("%s: the body leaks our credentials", target)
+		}
+	}
+
+	// And the journal says which half is wrong, which is the whole diagnosis.
+	if !strings.Contains(journal.String(), "GO2RTC_USER") {
+		t.Errorf("journal = %q, want it to name the misconfiguration", journal.String())
+	}
+	if strings.Contains(journal.String(), "la-equivocada") {
+		t.Error("the journal leaks the password")
 	}
 }

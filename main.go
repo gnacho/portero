@@ -48,6 +48,8 @@ type config struct {
 	haURL      string
 	haToken    string
 	go2rtcURL  string
+	go2rtcUser string
+	go2rtcPass string
 	stream     string
 	authUser   string
 	authPass   string
@@ -88,6 +90,8 @@ func loadConfig() (config, error) {
 		haURL:      strings.TrimRight(env("HA_URL", "http://127.0.0.1:8123"), "/"),
 		haToken:    os.Getenv("HA_TOKEN"),
 		go2rtcURL:  strings.TrimRight(env("GO2RTC_URL", "http://127.0.0.1:1984"), "/"),
+		go2rtcUser: os.Getenv("GO2RTC_USER"),
+		go2rtcPass: os.Getenv("GO2RTC_PASS"),
 		stream:     env("STREAM", "hikvision-doorbell"),
 		authUser:   os.Getenv("AUTH_USER"),
 		authPass:   os.Getenv("AUTH_PASS"),
@@ -241,10 +245,11 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			r.Out.URL.Path = whepTarget.Path
 			r.Out.URL.RawQuery = url.Values{"src": {cfg.stream}}.Encode()
 			r.Out.Host = whepTarget.Host
-			stripCallerCredentials(r)
+			a.useOwnCredentials(r)
 		},
-		Transport:     transport,
-		FlushInterval: 100 * time.Millisecond,
+		Transport:      transport,
+		FlushInterval:  100 * time.Millisecond,
+		ModifyResponse: watchUpstreamAuth(log, "whep", nil),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			log.Error("whep proxy", "err", err)
 			http.Error(w, "stream unavailable", http.StatusBadGateway)
@@ -266,10 +271,10 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			r.Out.URL.Path = strings.TrimPrefix(r.In.URL.Path, "/go2rtc")
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			r.Out.Host = mediaTarget.Host
-			stripCallerCredentials(r)
+			a.useOwnCredentials(r)
 		},
 		Transport:      transport,
-		ModifyResponse: rewriteMediaRedirect(log),
+		ModifyResponse: watchUpstreamAuth(log, "media", rewriteMediaRedirect(log)),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			log.Error("media proxy", "err", err)
 			http.Error(w, "media unavailable", http.StatusBadGateway)
@@ -286,9 +291,10 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			r.Out.URL.Path = snapTarget.Path
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			r.Out.Host = snapTarget.Host
-			stripCallerCredentials(r)
+			a.useOwnCredentials(r)
 		},
-		Transport: transport,
+		Transport:      transport,
+		ModifyResponse: watchUpstreamAuth(log, "snap", nil),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "snapshot unavailable", http.StatusBadGateway)
 		},
@@ -568,6 +574,18 @@ func stripCallerCredentials(r *httputil.ProxyRequest) {
 	r.Out.Header.Del("Cookie")
 }
 
+// useOwnCredentials replaces the caller's credentials with this service's own,
+// in that order: whatever arrived is dropped first, and what go2rtc asks for is
+// configured here. Unset means no header at all, which is what an
+// unauthenticated go2rtc expects and what it ignores if it is not asking.
+func (a *app) useOwnCredentials(r *httputil.ProxyRequest) {
+	stripCallerCredentials(r)
+	if a.cfg.go2rtcUser == "" && a.cfg.go2rtcPass == "" {
+		return
+	}
+	r.Out.SetBasicAuth(a.cfg.go2rtcUser, a.cfg.go2rtcPass)
+}
+
 // mediaPaths are the only go2rtc paths the clients need through the tunnel.
 // Everything else, and /api/config above all, stays private.
 var mediaPaths = map[string][]string{
@@ -575,6 +593,30 @@ var mediaPaths = map[string][]string{
 	"/api/stream.mp4":        {"src"},
 	"/api/hls/playlist.m3u8": {"id"},
 	"/api/hls/segment.ts":    {"id", "n"},
+}
+
+// errUpstreamUnauthorized is go2rtc refusing our credentials. Passing its 401
+// on would be worse than useless: the browser would open a login box for an
+// account the user does not have, on this service's domain, and a caller
+// cannot tell our 401 from go2rtc's. The difference is the whole diagnosis, so
+// it goes in the journal and the caller gets the honest answer, which is that
+// the stream is unavailable.
+var errUpstreamUnauthorized = errors.New("go2rtc refused our credentials")
+
+// watchUpstreamAuth turns that refusal into a logged error, and otherwise hands
+// over to next.
+func watchUpstreamAuth(log *slog.Logger, name string, next func(*http.Response) error) func(*http.Response) error {
+	return func(res *http.Response) error {
+		if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+			log.Error("go2rtc refused our credentials, check GO2RTC_USER and GO2RTC_PASS",
+				"proxy", name, "status", res.StatusCode)
+			return errUpstreamUnauthorized
+		}
+		if next == nil {
+			return nil
+		}
+		return next(res)
+	}
 }
 
 // errRedirectNotAllowed is a redirect to somewhere the tunnel does not reach.
