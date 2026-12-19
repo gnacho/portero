@@ -12,11 +12,13 @@ DOORBELL_PASS=
 AUTH_USER=user
 # Required unless LISTEN is a loopback address.
 AUTH_PASS=
-# Addresses or CIDRs of the reverse proxies in front of this service. Only from
-# these is X-Forwarded-For believed, which is what lets failed logins be counted
-# per real client instead of per proxy. Leave empty on a LAN-only deployment:
-# then the connection address is used and no header is trusted.
-TRUSTED_PROXIES=192.0.2.10
+# Addresses or CIDRs of every proxy hop in front of this service, loopback
+# included when a tunnel terminates TLS locally. Only from these is
+# X-Forwarded-For believed, and the list is walked from the right skipping them,
+# so a missing hop makes that hop the client for everyone. Leave empty on a
+# LAN-only deployment: then the connection address is used and no header is
+# trusted.
+TRUSTED_PROXIES=192.0.2.10,127.0.0.1
 ENTITY_CAMERA=camera.doorbell
 ENTITY_CALL_STATE=sensor.videoportero_call_state_2
 ENTITY_RELAY=switch.videoportero_door_1_relay

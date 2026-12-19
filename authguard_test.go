@@ -41,6 +41,21 @@ func TestAuthGuardClientIP(t *testing.T) {
 			"10.0.0.1, 8.8.8.8, 203.0.113.9", "203.0.113.9"},
 		{"garbage in the header", "192.168.1.201", "192.168.1.201:51000",
 			"not-an-ip", "192.168.1.201"},
+		// The deployed chain: TLS terminates locally in front of frps, so frps
+		// appends 127.0.0.1 after the real client. Taking the last entry made
+		// loopback the client for every remote user at once.
+		{"tunnel hop after the client", "192.168.1.201,127.0.0.1",
+			"192.168.1.201:51000", "79.117.128.141, 127.0.0.1", "79.117.128.141"},
+		{"several trusted hops", "192.168.1.0/24,127.0.0.1",
+			"192.168.1.201:51000", "203.0.113.9, 127.0.0.1, 192.168.1.5", "203.0.113.9"},
+		// Forging still gets nowhere: junk to the left of our own hops is never
+		// reached, because the walk stops at the first untrusted entry.
+		{"forged address behind the tunnel hop", "192.168.1.201,127.0.0.1",
+			"192.168.1.201:51000", "8.8.8.8, 79.117.128.141, 127.0.0.1", "79.117.128.141"},
+		{"every hop is ours", "192.168.1.0/24,127.0.0.1",
+			"192.168.1.201:51000", "127.0.0.1, 192.168.1.5", "192.168.1.201"},
+		{"malformed entry breaks the chain", "192.168.1.201,127.0.0.1",
+			"192.168.1.201:51000", "203.0.113.9, nonsense, 127.0.0.1", "192.168.1.201"},
 		{"cidr range", "192.168.1.0/24", "192.168.1.77:51000", "203.0.113.9", "203.0.113.9"},
 	}
 	for _, tc := range cases {
