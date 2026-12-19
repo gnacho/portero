@@ -36,6 +36,12 @@ var version = "dev"
 // giving up and logging the failure.
 const relayOffAttempts = 3
 
+// haRetryAfter is how long Home Assistant stays parked after refusing the
+// token. Long enough that a revoked token stops costing a request per second,
+// short enough that pasting a new one in the config is noticed without a
+// restart.
+const haRetryAfter = 5 * time.Minute
+
 type config struct {
 	listen     string
 	haURL      string
@@ -142,6 +148,39 @@ type app struct {
 	errMu      sync.Mutex
 	lastErrors string
 	hub        *stateHub
+	haAuth     haAuthState
+}
+
+// errHAUnauthorized marks a token Home Assistant refuses. A 401 is not
+// transient: retrying it once per second will never succeed, it just fills
+// errors[] forever and paints a warning the user cannot act on from the page.
+var errHAUnauthorized = errors.New("home assistant rejected the token")
+
+// haAuthState parks Home Assistant after a 401 and lets it back in after
+// haRetryAfter, so replacing the token does not need a restart.
+type haAuthState struct {
+	mu         sync.Mutex
+	rejectedAt time.Time
+}
+
+func (s *haAuthState) reject(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	first := s.rejectedAt.IsZero()
+	s.rejectedAt = now
+	return first
+}
+
+func (s *haAuthState) accept() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rejectedAt = time.Time{}
+}
+
+func (s *haAuthState) allowed(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rejectedAt.IsZero() || now.Sub(s.rejectedAt) >= haRetryAfter
 }
 
 // listensOnLoopback reports whether the address only accepts local clients.
@@ -355,9 +394,17 @@ func (a *app) haGet(ctx context.Context, entity string) (haState, error) {
 		return out, err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		if a.haAuth.reject(time.Now()) {
+			a.log.Error("home assistant rejected the token, parking it",
+				"status", res.Status, "retry_in", haRetryAfter)
+		}
+		return out, fmt.Errorf("ha %s: %w", entity, errHAUnauthorized)
+	}
 	if res.StatusCode != http.StatusOK {
 		return out, fmt.Errorf("ha %s: %s", entity, res.Status)
 	}
+	a.haAuth.accept()
 	err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&out)
 	return out, err
 }
@@ -369,6 +416,9 @@ type stateResponse struct {
 	Online    bool      `json:"online"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Errors    []string  `json:"errors,omitempty"`
+	// HAAuth is "unauthorized" while Home Assistant refuses the token, so the
+	// page can say what to fix instead of repeating a status code.
+	HAAuth string `json:"ha_auth,omitempty"`
 }
 
 func (a *app) fetchState(ctx context.Context) stateResponse {
@@ -390,10 +440,22 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		}
 		*dst = st
 	}
+	// Home Assistant is skipped with no token at all, and also while a token it
+	// already refused is parked: a 401 is not transient, so asking again this
+	// second cannot help.
+	rejected := a.cfg.haToken != "" && !a.haAuth.allowed(time.Now())
+	useHA := a.cfg.haToken != "" && !rejected
+	unreachable := "unavailable"
+	if rejected {
+		unreachable = "unauthorized"
+	}
 	// Only the sources actually in use are polled, so "online" means the ones
 	// we asked, not a fixed three.
-	tasks := 1
-	if a.cfg.haToken != "" {
+	tasks := 0
+	if a.bell != nil || useHA {
+		tasks++
+	}
+	if useHA {
 		tasks += 2
 	}
 	wg.Add(tasks)
@@ -412,29 +474,39 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 			}
 			call.State = normaliseCall(raw)
 		}()
-	} else {
+	} else if useHA {
 		go fetch(a.cfg.callState, &call)
-	}
-	// Without a token these two would fail on every poll, once a second, and
-	// paint a permanent warning on a page that works perfectly well: the video
-	// comes from go2rtc and the door from the device.
-	if a.cfg.haToken == "" {
-		camera.State, relay.State = "unavailable", "unavailable"
 	} else {
+		call.State = unreachable
+	}
+	// Without a usable token these two would fail on every poll, once a second,
+	// and paint a permanent warning on a page that works perfectly well: the
+	// video comes from go2rtc and the door from the device.
+	if useHA {
 		go fetch(a.cfg.camera, &camera)
 		go fetch(a.cfg.relay, &relay)
+	} else {
+		camera.State, relay.State = unreachable, unreachable
 	}
 	wg.Wait()
 	a.logStateErrors(errs)
 
-	return stateResponse{
+	res := stateResponse{
 		Call:      call.State,
 		Camera:    camera.State,
 		Relay:     relay.State,
-		Online:    len(errs) < tasks,
+		Online:    tasks > 0 && len(errs) < tasks,
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
+	// A distinct condition, not a line in errors[]: the page can ask for a new
+	// token instead of showing a raw 401 nobody can act on from there.
+	if rejected || slices.ContainsFunc(errs, func(e string) bool {
+		return strings.Contains(e, errHAUnauthorized.Error())
+	}) {
+		res.HAAuth = "unauthorized"
+	}
+	return res
 }
 
 // mediaPaths are the only go2rtc paths the clients need through the tunnel.

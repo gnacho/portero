@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -172,5 +173,81 @@ func TestFetchStateSkipsHomeAssistantWithoutAToken(t *testing.T) {
 	}
 	if len(got.Errors) != 0 || !got.Online {
 		t.Fatalf("errors = %v online = %v, want none and true", got.Errors, got.Online)
+	}
+}
+
+func TestFetchStateParksARejectedToken(t *testing.T) {
+	dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"CallStatus":{"status":"idle"}}`)
+	})
+	defer dev.Close()
+
+	// Counted atomically: the two entities are polled in parallel.
+	var haCalls atomic.Int64
+	ha := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		haCalls.Add(1)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer ha.Close()
+
+	a := &app{
+		cfg: config{
+			haURL: ha.URL, haToken: "stale", relay: "switch.relay",
+			camera: "camera.door", pollTimout: 2 * time.Second,
+		},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client: ha.Client(),
+		bell:   newDoorbellClient(dev.URL, "admin", "secret"),
+	}
+
+	first := a.fetchState(context.Background())
+	if n := haCalls.Load(); n != 2 {
+		t.Fatalf("first poll asked home assistant %d times, want 2", n)
+	}
+	if first.HAAuth != "unauthorized" {
+		t.Fatalf("ha_auth = %q, want unauthorized", first.HAAuth)
+	}
+
+	// The second poll must not ask again: that is the whole point, one 401 per
+	// second is what #20 is about.
+	second := a.fetchState(context.Background())
+	if n := haCalls.Load(); n != 2 {
+		t.Fatalf("second poll asked home assistant again, calls = %d, want 2", n)
+	}
+	if second.HAAuth != "unauthorized" {
+		t.Fatalf("ha_auth = %q, want unauthorized", second.HAAuth)
+	}
+	if second.Camera != "unauthorized" || second.Relay != "unauthorized" {
+		t.Fatalf("camera/relay = %q/%q, want unauthorized", second.Camera, second.Relay)
+	}
+	if len(second.Errors) != 0 {
+		t.Fatalf("errors = %v, want none: a parked token is a condition, not a failing source", second.Errors)
+	}
+	if second.Call != "idle" || !second.Online {
+		t.Fatalf("call = %q online = %v, want idle and true: the doorbell still answers", second.Call, second.Online)
+	}
+}
+
+func TestHAAuthStateLetsTheTokenBackInAfterTheWait(t *testing.T) {
+	var s haAuthState
+	now := time.Now()
+	if !s.allowed(now) {
+		t.Fatal("allowed() = false on a fresh state, want true")
+	}
+	if !s.reject(now) {
+		t.Fatal("reject() = false the first time, want true so it is logged once")
+	}
+	if s.reject(now) {
+		t.Fatal("reject() = true twice, want false: the log line must not repeat")
+	}
+	if s.allowed(now.Add(haRetryAfter - time.Second)) {
+		t.Fatal("allowed() = true before the wait is over, want false")
+	}
+	if !s.allowed(now.Add(haRetryAfter)) {
+		t.Fatal("allowed() = false after the wait, want true: a new token must be picked up without a restart")
+	}
+	s.accept()
+	if !s.allowed(now) {
+		t.Fatal("allowed() = false after accept(), want true")
 	}
 }
