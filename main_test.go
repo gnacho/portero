@@ -392,3 +392,122 @@ func TestLogStateErrorsOnlyOnChange(t *testing.T) {
 		t.Fatalf("logged the recovery %d times, want 1", got)
 	}
 }
+
+// Credentials prove who the caller is to this service and nothing else. go2rtc
+// does not authenticate these endpoints, Basic is the password in clear text
+// once the base64 comes off, and on a split deployment the header would cross
+// the network on every frame and every HLS segment.
+func TestUpstreamNeverReceivesCallerCredentials(t *testing.T) {
+	var gotAuth, gotCookie, gotPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		gotPath = r.URL.Path + "?" + r.URL.RawQuery
+		fmt.Fprintln(w, "ok")
+	}))
+	defer upstream.Close()
+
+	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		go2rtcURL:  upstream.URL,
+		stream:     "s1",
+		authUser:   "nacho",
+		authPass:   "secretpass",
+		tokens:     []string{"device-token"},
+		devicesRaw: `[{"id":"portero","kind":"doorbell","stream":"s1"},{"id":"jardin","stream":"s2"}]`,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	cases := []struct {
+		name     string
+		target   string
+		method   string
+		wantPath string
+	}{
+		{"doorbell snapshot", "/api/snapshot.jpg", http.MethodGet, "/api/frame.jpeg?src=s1"},
+		{"device snapshot", "/api/devices/jardin/snapshot.jpg", http.MethodGet, "/api/frame.jpeg?src=s2"},
+		{"hls playlist", "/go2rtc/api/stream.m3u8", http.MethodGet, "/api/stream.m3u8?src=s1"},
+		{"progressive mp4", "/go2rtc/api/stream.mp4", http.MethodGet, "/api/stream.mp4?src=s1"},
+		{"webrtc offer", "/api/webrtc", http.MethodPost, ""},
+	}
+
+	for _, tc := range cases {
+		for _, auth := range []string{"basic", "bearer"} {
+			t.Run(tc.name+" with "+auth, func(t *testing.T) {
+				gotAuth, gotCookie, gotPath = "", "", ""
+				req, err := http.NewRequest(tc.method, srv.URL+tc.target, strings.NewReader(""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if auth == "basic" {
+					req.SetBasicAuth("nacho", "secretpass")
+				} else {
+					req.Header.Set("Authorization", "Bearer device-token")
+				}
+				// A reverse proxy with its own login in front puts a session
+				// cookie on every request to the hostname, so it travels too.
+				req.Header.Set("Cookie", "session=supersecret")
+
+				res, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				if res.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200: the request never reached upstream", res.StatusCode)
+				}
+				if gotAuth != "" {
+					t.Errorf("upstream received Authorization %q", gotAuth)
+				}
+				if gotCookie != "" {
+					t.Errorf("upstream received Cookie %q", gotCookie)
+				}
+				if tc.wantPath != "" && gotPath != tc.wantPath {
+					t.Errorf("upstream path = %q, want %q", gotPath, tc.wantPath)
+				}
+			})
+		}
+	}
+}
+
+// The stream is named by configuration, never by the caller: a snapshot request
+// must not be able to point go2rtc at something that is not set up here.
+func TestSnapshotIgnoresTheCallersQuery(t *testing.T) {
+	var gotQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		fmt.Fprintln(w, "ok")
+	}))
+	defer upstream.Close()
+
+	a, err := newApp(config{
+		listen:     "127.0.0.1:0",
+		go2rtcURL:  upstream.URL,
+		stream:     "s1",
+		devicesRaw: `[{"id":"portero","kind":"doorbell","stream":"s1"}]`,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	for _, target := range []string{
+		"/api/snapshot.jpg?src=rtsp://evil/x",
+		"/api/devices/portero/snapshot.jpg?src=rtsp://evil/x",
+	} {
+		gotQuery = ""
+		res, err := http.Get(srv.URL + target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if gotQuery != "src=s1" {
+			t.Errorf("%s: upstream query = %q, want src=s1", target, gotQuery)
+		}
+	}
+}
