@@ -93,6 +93,14 @@ func normaliseCall(raw string) string {
 	}
 }
 
+// talkSampleRate is G.711 µ-law, 8 kHz mono: one byte per sample.
+const talkSampleRate = 8000
+
+// talkWriteTimeout bounds a single frame write. 320 bytes is 40 ms of audio and
+// leaves the kernel buffer immediately on a healthy socket, so anything near
+// this means the device is not reading.
+const talkWriteTimeout = 5 * time.Second
+
 // challenge performs an unauthenticated request to obtain a fresh digest
 // challenge. Hikvision invalidates a nonce after use, and a streamed body can
 // not be replayed across the 401 retry, so the audio upload signs itself with a
@@ -260,6 +268,21 @@ func (d *doorbellClient) talk(ctx context.Context, audio io.Reader) error {
 	}
 	defer conn.Close()
 
+	// Closing the socket is the only thing that unblocks a parked read or
+	// write: cancelling the context does not reach them. Without this, a
+	// doorbell that stops draining its window parks the write forever, the
+	// goroutine leaks and the deferred close never runs, which leaves the one
+	// audio channel the device has open until a restart.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
+
 	header := fmt.Sprintf(
 		"PUT %s HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\n"+
 			"Content-Type: application/octet-stream\r\nContent-Length: 0\r\n"+
@@ -282,7 +305,20 @@ func (d *doorbellClient) talk(ctx context.Context, audio io.Reader) error {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	// Pace the frames at 8 kHz µ-law so the device is not flooded.
+	// Pace the frames at 8 kHz µ-law so the device is not flooded. Measured
+	// against a fixed start time, not by sleeping the length of each chunk:
+	// that way the time spent reading and writing is part of the budget
+	// instead of being added on top of it, which fed the device slowly and
+	// drifted further behind the longer someone talked.
+	write := func(b []byte) error {
+		if err := conn.SetWriteDeadline(time.Now().Add(talkWriteTimeout)); err != nil {
+			return err
+		}
+		_, err := conn.Write(b)
+		return err
+	}
+	started := time.Now()
+	var sent int
 	buf := make([]byte, 320)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -290,10 +326,17 @@ func (d *doorbellClient) talk(ctx context.Context, audio io.Reader) error {
 		}
 		n, readErr := audio.Read(buf)
 		if n > 0 {
-			if _, err := conn.Write(buf[:n]); err != nil {
+			if err := write(buf[:n]); err != nil {
 				return err
 			}
-			time.Sleep(time.Duration(n) * time.Second / 8000)
+			sent += n
+			if wait := time.Duration(sent)*time.Second/talkSampleRate - time.Since(started); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(wait):
+				}
+			}
 		}
 		if readErr == io.EOF {
 			break
@@ -304,8 +347,10 @@ func (d *doorbellClient) talk(ctx context.Context, audio io.Reader) error {
 	}
 
 	// Trailing silence so the last syllable is not cut.
-	silence := bytes.Repeat([]byte{0xff}, 800)
-	_, _ = conn.Write(silence)
-	time.Sleep(100 * time.Millisecond)
+	_ = write(bytes.Repeat([]byte{0xff}, 800))
+	select {
+	case <-ctx.Done():
+	case <-time.After(100 * time.Millisecond):
+	}
 	return nil
 }
