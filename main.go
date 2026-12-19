@@ -241,7 +241,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			r.Out.URL.Path = whepTarget.Path
 			r.Out.URL.RawQuery = url.Values{"src": {cfg.stream}}.Encode()
 			r.Out.Host = whepTarget.Host
-			r.Out.Header.Del("Authorization")
+			stripCallerCredentials(r)
 		},
 		Transport:     transport,
 		FlushInterval: 100 * time.Millisecond,
@@ -266,6 +266,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 			r.Out.URL.Path = strings.TrimPrefix(r.In.URL.Path, "/go2rtc")
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			r.Out.Host = mediaTarget.Host
+			stripCallerCredentials(r)
 		},
 		Transport: transport,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -274,13 +275,17 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		},
 	}
 
+	// One proxy for every still frame, device or not. The stream is chosen by
+	// the handler and arrives in the query already, so nothing a caller sends
+	// reaches go2rtc: not the stream name, and not the credentials.
 	a.snap = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme = snapTarget.Scheme
 			r.Out.URL.Host = snapTarget.Host
 			r.Out.URL.Path = snapTarget.Path
-			r.Out.URL.RawQuery = url.Values{"src": {cfg.stream}}.Encode()
+			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			r.Out.Host = snapTarget.Host
+			stripCallerCredentials(r)
 		},
 		Transport: transport,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -337,7 +342,7 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("POST /api/action", a.handleAction)
 	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
-	mux.Handle("GET /api/snapshot.jpg", a.snap)
+	mux.HandleFunc("GET /api/snapshot.jpg", a.handleSnapshot)
 	mux.HandleFunc("GET /go2rtc/", a.handleMedia)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -549,6 +554,19 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	return res
 }
 
+// stripCallerCredentials removes what proves who the caller is before the
+// request leaves for go2rtc. go2rtc does not authenticate these endpoints and
+// has no use for the header, while Basic is the password in clear text once the
+// base64 comes off, and on a split deployment it would cross the network on
+// every frame and every HLS segment. A session cookie is the same problem
+// wearing a different name, and arrives whenever something like a reverse proxy
+// with its own login sits in front. Whatever upstream needs for itself is
+// configured here, never borrowed from the caller.
+func stripCallerCredentials(r *httputil.ProxyRequest) {
+	r.Out.Header.Del("Authorization")
+	r.Out.Header.Del("Cookie")
+}
+
 // mediaPaths are the only go2rtc paths the clients need through the tunnel.
 // Everything else, and /api/config above all, stays private.
 var mediaPaths = map[string][]string{
@@ -646,19 +664,22 @@ func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no snapshot available", http.StatusNotFound)
 		return
 	}
-	proxy := &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			target, _ := url.Parse(a.cfg.go2rtcURL + "/api/frame.jpeg")
-			pr.Out.URL.Scheme = target.Scheme
-			pr.Out.URL.Host = target.Host
-			pr.Out.URL.Path = target.Path
-			pr.Out.URL.RawQuery = url.Values{"src": {device.Stream}}.Encode()
-			pr.Out.Host = target.Host
-		},
-		Transport: a.client.Transport,
-	}
+	a.serveFrame(w, r, device.Stream)
+}
+
+// handleSnapshot is the single-doorbell endpoint the page and the app still use.
+func (a *app) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	a.serveFrame(w, r, a.cfg.stream)
+}
+
+// serveFrame asks go2rtc for a still of a stream named here, not by the caller:
+// the query is replaced rather than merged, so a request cannot reach a stream
+// that is not configured.
+func (a *app) serveFrame(w http.ResponseWriter, r *http.Request, stream string) {
+	out := r.Clone(r.Context())
+	out.URL.RawQuery = url.Values{"src": {stream}}.Encode()
 	w.Header().Set("Cache-Control", "no-store")
-	proxy.ServeHTTP(w, r)
+	a.snap.ServeHTTP(w, out)
 }
 
 func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
