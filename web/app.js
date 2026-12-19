@@ -429,10 +429,7 @@ async function act(action, button) {
 
 function messageFor(action) {
   switch (action) {
-    case "answer":
-      return video.muted
-        ? "Llamada contestada. Toca el vídeo para oír: el navegador bloqueó el audio."
-        : "Llamada contestada";
+    case "answer": return "Llamada contestada";
     case "hangup": return "Llamada colgada";
     case "reject": return "Llamada rechazada";
     case "open": return "Puerta abierta";
@@ -468,11 +465,14 @@ document.querySelectorAll("[data-action]").forEach((button) => {
       armOpen();
       return;
     }
-    // Answering means wanting to hear whoever is at the door. Leaving that to
-    // the speaker icon costs a second gesture at the worst possible moment.
+    // Answering means wanting to hear whoever is at the door, so it turns the
+    // sound on too. The two are fired together and neither waits for the
+    // other: video.play() does not settle while the element has no data, and
+    // nothing about answering the door should queue behind a video element.
     if (action === "answer") {
-      enableSound().then(() => act(action, button));
-      return;
+      enableSound().then((ok) => {
+        if (!ok) showAnswer("El navegador ha bloqueado el audio. Toca el vídeo para oír.");
+      });
     }
     act(action, button);
   });
