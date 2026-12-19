@@ -56,9 +56,17 @@ func (g *authGuard) now() time.Time {
 // on it would lock out every user at once on the first guesser.
 //
 // The forwarded header is only read when the connection itself comes from a
-// configured proxy, and then the last entry is taken, not the first: a proxy
-// appends the address that connected to it, so anything a client sent of its own
-// accord sits earlier in the list and cannot be used to rotate identities.
+// configured proxy, and then the list is walked from the right, skipping
+// entries that are themselves trusted proxies and stopping at the first that is
+// not. Each proxy appends the address that connected to it, so everything a
+// client sent of its own accord sits to the left of the entries our own
+// infrastructure added: reading right to left cannot be steered from outside,
+// while taking the leftmost entry would let a client claim any address it likes.
+//
+// Skipping rather than taking the last entry matters with a chain. Here the
+// tunnel terminates TLS locally in front of frps, so frps appends 127.0.0.1
+// after the real client and a blind last-entry read holds loopback responsible
+// for every remote user at once.
 func (g *authGuard) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -73,11 +81,22 @@ func (g *authGuard) clientIP(r *http.Request) string {
 		return host
 	}
 	parts := strings.Split(forwarded, ",")
-	last := strings.TrimSpace(parts[len(parts)-1])
-	if net.ParseIP(last) == nil {
-		return host
+	for i := len(parts) - 1; i >= 0; i-- {
+		candidate := strings.TrimSpace(parts[i])
+		parsed := net.ParseIP(candidate)
+		if parsed == nil {
+			// A malformed entry breaks the chain of custody: nothing to its
+			// left can be attributed to a proxy we trust.
+			return host
+		}
+		if g.isTrusted(parsed) {
+			continue
+		}
+		return candidate
 	}
-	return last
+	// Every hop was one of ours, which happens on a LAN request that went
+	// through the proxy. The connection address is the honest answer.
+	return host
 }
 
 func (g *authGuard) isTrusted(ip net.IP) bool {

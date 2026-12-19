@@ -103,6 +103,14 @@ announces the block, so a phone looping on a revoked token cannot flood the
 journal. Behind a proxy, set `TRUSTED_PROXIES`: without it every request carries
 the proxy's address and one guesser would lock out the whole house.
 
+`X-Forwarded-For` is read only on connections from those proxies, and the list
+is walked from the right, skipping trusted entries and stopping at the first
+that is not one. List every hop your chain adds, loopback included when a tunnel
+terminates TLS locally: miss one and the block lands on the hop instead of the
+client, which is every remote user at once. Anything to the left of the first
+untrusted entry is ignored, so a client cannot claim an address by sending its
+own header.
+
 ## Public exposure
 
 The reference deployment publishes this backend through the home FRP chain
