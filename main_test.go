@@ -511,3 +511,102 @@ func TestSnapshotIgnoresTheCallersQuery(t *testing.T) {
 		}
 	}
 }
+
+// go2rtc answers stream.mp4 with a redirect to HLS for Safari. Measured against
+// the real deployment: Chrome gets 200, an iPhone gets
+// 301 -> /api/stream.m3u8?src=hikvision-doorbell&mp4, a path this service does
+// not serve. The browser followed it into a 404 and gave up, so an iPhone away
+// from home, where WebRTC cannot connect, saw no video at all.
+func TestMediaProxyRewritesGo2rtcRedirects(t *testing.T) {
+	var sendLocation string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sendLocation == "" {
+			fmt.Fprintln(w, "ok")
+			return
+		}
+		w.Header().Set("Location", sendLocation)
+		w.WriteHeader(http.StatusMovedPermanently)
+	}))
+	defer upstream.Close()
+
+	a, err := newApp(config{
+		listen:    "127.0.0.1:0",
+		go2rtcURL: upstream.URL,
+		stream:    "s1",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	// Follow nothing: the Location itself is what is under test.
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+
+	cases := []struct {
+		name         string
+		location     string
+		wantCode     int
+		wantLocation string
+	}{
+		{
+			name:         "the HLS redirect, verbatim from go2rtc",
+			location:     "/api/stream.m3u8?src=s1&mp4",
+			wantCode:     http.StatusMovedPermanently,
+			wantLocation: "/go2rtc/api/stream.m3u8?src=s1&mp4",
+		},
+		{
+			name:         "an absolute one loses go2rtc's host, unreachable from the browser",
+			location:     "http://192.168.1.244:1984/api/stream.m3u8?src=s1",
+			wantCode:     http.StatusMovedPermanently,
+			wantLocation: "/go2rtc/api/stream.m3u8?src=s1",
+		},
+		{
+			name:         "the HLS playlist redirect",
+			location:     "/api/hls/playlist.m3u8?id=3nnf65D9",
+			wantCode:     http.StatusMovedPermanently,
+			wantLocation: "/go2rtc/api/hls/playlist.m3u8?id=3nnf65D9",
+		},
+		{
+			// A Location is a path of go2rtc's choosing, and the private API is
+			// deliberately out of reach: prefixing it blindly would publish it.
+			name:     "a redirect into the private API is refused here",
+			location: "/api/config",
+			wantCode: http.StatusBadGateway,
+		},
+		{
+			name:     "and so is anywhere else",
+			location: "https://evil.example/steal",
+			wantCode: http.StatusBadGateway,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sendLocation = tc.location
+			res, err := client.Get(srv.URL + "/go2rtc/api/stream.mp4")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != tc.wantCode {
+				t.Errorf("status = %d, want %d", res.StatusCode, tc.wantCode)
+			}
+			if got := res.Header.Get("Location"); got != tc.wantLocation {
+				t.Errorf("Location = %q, want %q", got, tc.wantLocation)
+			}
+		})
+	}
+
+	// Nothing changes for the answer that is not a redirect.
+	sendLocation = ""
+	res, err := client.Get(srv.URL + "/go2rtc/api/stream.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200 when go2rtc serves the stream", res.StatusCode)
+	}
+}
