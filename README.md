@@ -80,6 +80,7 @@ Environment based. See `deploy/portero.conf.example`.
 | `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
 | `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
 | `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
+| `TRUSTED_PROXIES` | empty | addresses or CIDRs whose `X-Forwarded-For` is believed |
 | `ENTITY_CAMERA` | `camera.192_168_1_114` | camera entity |
 | `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | fallback call sensor |
 | `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | door relay |
@@ -94,6 +95,13 @@ restart inside the pulse window cannot leave the door unlocked.
 
 The service refuses to start without `AUTH_PASS` when `LISTEN` is not a loopback
 address, so a missing password cannot publish the door opener.
+
+Failed logins are counted per client: ten within five minutes and that address
+gets `429` for fifteen minutes, the real password included. Failures are logged
+with the address, at most one line per address per window plus the one that
+announces the block, so a phone looping on a revoked token cannot flood the
+journal. Behind a proxy, set `TRUSTED_PROXIES`: without it every request carries
+the proxy's address and one guesser would lock out the whole house.
 
 ## Public exposure
 
