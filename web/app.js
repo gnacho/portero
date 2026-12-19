@@ -31,6 +31,8 @@ let transport = "webrtc";
 // LAN candidates on UDP 8555, so outside the LAN WebRTC never connects and
 // retrying it first would cost six seconds of black frame on every reconnect.
 let webrtcBroken = false;
+// What to say once the progressive stream actually plays.
+let tcpNote = "";
 
 const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
 
@@ -186,10 +188,15 @@ function playOverTcp(reason) {
   clearVideo();
   transport = "mp4";
   webrtcBroken = true;
+  tcpNote = reason || (video.muted ? "Vídeo por TCP. Pulsa el altavoz para oír." : "");
   video.src = "/go2rtc/api/stream.mp4?ts=" + Date.now();
   video.play().catch(() => showNote("Pulsa el vídeo para iniciar la reproducción"));
-  setStatus("En vivo", "live");
-  showNote(reason || (video.muted ? "Vídeo por TCP. Pulsa el altavoz para oír." : ""));
+  // Live is claimed when there is an image, not when the request leaves. The
+  // status is what tells a person whether they are looking at the door right
+  // now, and saying live without a frame behind it is worse than saying
+  // nothing: they end up talking to a stream that is not there.
+  setStatus("Conectando", "idle");
+  showNote(tcpNote);
 }
 
 async function connect() {
@@ -430,8 +437,16 @@ video.addEventListener("click", () => {
   if (video.paused) video.play().catch(() => {});
 });
 
-// The progressive stream has no connection state of its own: if go2rtc closes it
-// or the request fails, the element reports it here.
+// The progressive stream has no connection state of its own, so the element
+// reporting an image is the equivalent of WebRTC reaching "connected".
+video.addEventListener("playing", () => {
+  if (transport !== "mp4" || paused) return;
+  retry = 0;
+  setStatus("En vivo", "live");
+  showNote(tcpNote);
+});
+
+// If go2rtc closes it or the request fails, the element reports it here.
 for (const event of ["error", "ended"]) {
   video.addEventListener(event, () => {
     if (transport === "mp4" && !paused) scheduleRetry();
