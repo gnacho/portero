@@ -32,8 +32,13 @@ func newStateHub(log *slog.Logger, fetch func(context.Context) stateResponse, in
 
 // subscribe registers a client. The returned cancel function removes it; the
 // channel is never closed so the poller can send without checking membership.
+//
+// The buffer holds exactly one state, the current one. A client that cannot
+// keep up should fall behind by losing intermediate states, never by losing the
+// latest one: nobody needs to know the door was idle four seconds ago, and
+// everybody needs to know it is ringing now.
 func (h *stateHub) subscribe() (<-chan stateResponse, func()) {
-	ch := make(chan stateResponse, 4)
+	ch := make(chan stateResponse, 1)
 
 	h.mu.Lock()
 	h.subs[ch] = false
@@ -70,7 +75,8 @@ func (h *stateHub) run() {
 			h.last.Call != state.Call ||
 			h.last.Camera != state.Camera ||
 			h.last.Relay != state.Relay ||
-			h.last.Online != state.Online
+			h.last.Online != state.Online ||
+			h.last.HAAuth != state.HAAuth
 		if changed {
 			h.last = &state
 			h.log.Info("call state changed", "call", state.Call, "subscribers", len(h.subs))
@@ -81,11 +87,16 @@ func (h *stateHub) run() {
 			if !changed && sent {
 				continue
 			}
+			// Replace whatever the client has not picked up yet. Dropping the
+			// new state instead, which is what a plain non-blocking send does,
+			// loses it for good: h.last has already moved on, so the next poll
+			// sees no change and sends nothing.
 			select {
-			case ch <- state:
-				h.subs[ch] = true
+			case <-ch:
 			default:
 			}
+			ch <- state
+			h.subs[ch] = true
 		}
 		h.mu.Unlock()
 
