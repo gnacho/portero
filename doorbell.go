@@ -161,6 +161,34 @@ func (d *doorbellClient) closeChannel(ctx context.Context) error {
 	return nil
 }
 
+// openDoor unlocks the door through the device itself. The doorbell owns the
+// unlock window, so unlike the Home Assistant relay there is no pulse to
+// schedule and nothing left open if this process dies mid-way.
+func (d *doorbellClient) openDoor(ctx context.Context) error {
+	const body = `<RemoteControlDoor><cmd>open</cmd></RemoteControlDoor>`
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		d.baseURL+"/ISAPI/AccessControl/RemoteControl/door/1", strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/xml")
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	payload, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("openDoor: %s", res.Status)
+	}
+	// The device answers 200 with an error document when it refuses, so the
+	// status code alone is not enough.
+	if !bytes.Contains(payload, []byte("<statusString>OK</statusString>")) {
+		return fmt.Errorf("openDoor: rejected: %s", strings.TrimSpace(string(payload)))
+	}
+	return nil
+}
+
 // callSignal sends an answer or cancel command. The Home Assistant add-on fails
 // on this unit, but the device accepts the ISAPI call directly.
 func (d *doorbellClient) callSignal(ctx context.Context, cmd string) error {

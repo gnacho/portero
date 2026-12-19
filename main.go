@@ -67,6 +67,10 @@ func env(key, fallback string) string {
 	return fallback
 }
 
+func (c config) doorbellConfigured() bool {
+	return c.doorURL != "" && c.doorUser != "" && c.doorPass != ""
+}
+
 func loadConfig() (config, error) {
 	c := config{
 		listen:     env("LISTEN", ":8098"),
@@ -100,8 +104,10 @@ func loadConfig() (config, error) {
 			c.haToken = strings.TrimSpace(string(raw))
 		}
 	}
-	if c.haToken == "" {
-		return c, errors.New("HA_TOKEN or HA_TOKEN_FILE is required")
+	// With a doorbell reachable over ISAPI nothing needs Home Assistant: call
+	// status, answering and the door itself all go straight to the device.
+	if c.haToken == "" && !c.doorbellConfigured() {
+		return c, errors.New("HA_TOKEN or HA_TOKEN_FILE is required without DOORBELL_URL")
 	}
 	if _, err := url.Parse(c.haURL); err != nil {
 		return c, fmt.Errorf("bad HA_URL: %w", err)
@@ -240,7 +246,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 	}
 	log.Info("devices", "count", len(devices), "streams", len(a.streams))
 
-	if cfg.doorURL != "" && cfg.doorUser != "" && cfg.doorPass != "" {
+	if cfg.doorbellConfigured() {
 		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
 		log.Info("call status from the doorbell", "url", cfg.doorURL)
 	} else {
@@ -384,7 +390,13 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		}
 		*dst = st
 	}
-	wg.Add(3)
+	// Only the sources actually in use are polled, so "online" means the ones
+	// we asked, not a fixed three.
+	tasks := 1
+	if a.cfg.haToken != "" {
+		tasks += 2
+	}
+	wg.Add(tasks)
 	if a.bell != nil {
 		go func() {
 			defer wg.Done()
@@ -403,8 +415,15 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	} else {
 		go fetch(a.cfg.callState, &call)
 	}
-	go fetch(a.cfg.camera, &camera)
-	go fetch(a.cfg.relay, &relay)
+	// Without a token these two would fail on every poll, once a second, and
+	// paint a permanent warning on a page that works perfectly well: the video
+	// comes from go2rtc and the door from the device.
+	if a.cfg.haToken == "" {
+		camera.State, relay.State = "unavailable", "unavailable"
+	} else {
+		go fetch(a.cfg.camera, &camera)
+		go fetch(a.cfg.relay, &relay)
+	}
 	wg.Wait()
 	a.logStateErrors(errs)
 
@@ -412,7 +431,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		Call:      call.State,
 		Camera:    camera.State,
 		Relay:     relay.State,
-		Online:    len(errs) < 3,
+		Online:    len(errs) < tasks,
 		UpdatedAt: time.Now().UTC(),
 		Errors:    errs,
 	}
@@ -646,7 +665,16 @@ func (a *app) press(ctx context.Context, entity string) error {
 	return a.callService(ctx, "button", "press", entity, nil)
 }
 
+// openDoor prefers the doorbell over the Home Assistant relay: the relay needs a
+// long-lived token that nobody renews, and the device unlocks on its own timer.
 func (a *app) openDoor(ctx context.Context) error {
+	if a.bell != nil {
+		return a.bell.openDoor(ctx)
+	}
+	return a.openDoorViaRelay(ctx)
+}
+
+func (a *app) openDoorViaRelay(ctx context.Context) error {
 	if err := a.callService(ctx, "switch", "turn_on", a.cfg.relay, nil); err != nil {
 		return err
 	}
@@ -683,6 +711,11 @@ func (a *app) relayOff(ctx context.Context) error {
 // reconcileRelay closes the relay if a restart happened inside a pulse window,
 // which would otherwise keep the door unlocked for good.
 func (a *app) reconcileRelay(ctx context.Context) {
+	if a.bell != nil {
+		// Nothing to reconcile: the door is opened over ISAPI and the device
+		// closes it on its own.
+		return
+	}
 	state, err := a.haGet(ctx, a.cfg.relay)
 	if err != nil {
 		a.log.Warn("relay reconcile skipped", "err", err)
