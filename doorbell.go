@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/icholy/digest"
@@ -20,10 +22,22 @@ import (
 // doorbellClient reads the call status straight from the doorbell over ISAPI.
 // The Home Assistant add-on does not publish the ringing event for this unit,
 // but the device reports the call in callStatus within the same second.
+// errChannelBusy marks the one case the device reports as a conflict rather
+// than a fault: the single two-way audio channel is already taken. It is not a
+// failure of ours or of the device, and the caller needs to be told apart from
+// a real breakage so it can say who is holding it.
+var errChannelBusy = errors.New("the audio channel is already in use")
+
 type doorbellClient struct {
 	baseURL  string
 	username string
 	password string
+
+	// talking is held for the length of a talk. The device has one channel and
+	// answers a second open with Device Busy, so a second attempt from this
+	// service is refused here instead of being taken to the device to be
+	// refused there.
+	talking atomic.Bool
 }
 
 func newDoorbellClient(baseURL, username, password string) *doorbellClient {
@@ -96,6 +110,13 @@ func normaliseCall(raw string) string {
 // isapiStatusOK is the statusCode the device returns when it accepts a command.
 const isapiStatusOK = 1
 
+// isapiStatusBusy is what it returns when the resource is already taken,
+// measured on the second open of the two-way audio channel:
+//
+//	<statusCode>2</statusCode><statusString>Device Busy</statusString>
+//	<subStatusCode>deviceBusy</subStatusCode>
+const isapiStatusBusy = 2
+
 // talkSampleRate is G.711 µ-law, 8 kHz mono: one byte per sample.
 const talkSampleRate = 8000
 
@@ -143,7 +164,14 @@ func (d *doorbellClient) openChannel(ctx context.Context) (string, error) {
 	defer res.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("open: %s", res.Status)
+		// The device explains itself in the body, in XML here rather than the
+		// JSON the command endpoints use: statusCode 2 with subStatusCode
+		// deviceBusy is the channel being held, which is a conflict and not a
+		// fault. The status line alone says 500 and means nothing of the sort.
+		if isChannelBusy(body) {
+			return "", errChannelBusy
+		}
+		return "", fmt.Errorf("open: %s: %s", res.Status, strings.TrimSpace(string(body)))
 	}
 	var payload struct {
 		SessionID string `xml:"sessionId"`
@@ -225,6 +253,22 @@ func (d *doorbellClient) callSignal(ctx context.Context, cmd string) error {
 	return nil
 }
 
+// isChannelBusy reports whether an ISAPI error document is the two-way audio
+// channel already being held. Either marker is enough: the numeric code is the
+// documented one, and subStatusCode is the one that survives a translated
+// statusString.
+func isChannelBusy(payload []byte) bool {
+	var res struct {
+		StatusCode int    `xml:"statusCode"`
+		SubStatus  string `xml:"subStatusCode"`
+	}
+	if err := xml.Unmarshal(payload, &res); err != nil {
+		return false
+	}
+	return res.StatusCode == isapiStatusBusy ||
+		strings.EqualFold(res.SubStatus, "deviceBusy")
+}
+
 // isapiAccepted reports whether a JSON ISAPI response is an acceptance. The
 // device answers statusCode 1 with statusString OK when it takes a command, and
 // this unit rejects with an HTTP error on the callSignal endpoint, but it does
@@ -256,6 +300,11 @@ func isapiAccepted(payload []byte) error {
 // Content-Length: 0 and the raw µ-law frames are written on the same socket
 // after the response headers, paced at the codec rate.
 func (d *doorbellClient) talk(ctx context.Context, audio io.Reader) error {
+	if !d.talking.CompareAndSwap(false, true) {
+		return errChannelBusy
+	}
+	defer d.talking.Store(false)
+
 	if _, err := d.openChannel(ctx); err != nil {
 		return err
 	}
