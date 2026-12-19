@@ -398,7 +398,10 @@ async function act(action, button) {
 
 function messageFor(action) {
   switch (action) {
-    case "answer": return "Llamada contestada";
+    case "answer":
+      return video.muted
+        ? "Llamada contestada. Toca el vídeo para oír: el navegador bloqueó el audio."
+        : "Llamada contestada";
     case "hangup": return "Llamada colgada";
     case "reject": return "Llamada rechazada";
     case "open": return "Puerta abierta";
@@ -434,21 +437,41 @@ document.querySelectorAll("[data-action]").forEach((button) => {
       armOpen();
       return;
     }
+    // Answering means wanting to hear whoever is at the door. Leaving that to
+    // the speaker icon costs a second gesture at the worst possible moment.
+    if (action === "answer") {
+      enableSound().then(() => act(action, button));
+      return;
+    }
     act(action, button);
   });
 });
 
-soundBtn.addEventListener("click", async () => {
-  video.muted = !video.muted;
-  soundBtn.setAttribute("aria-pressed", String(!video.muted));
-  if (!video.muted) {
-    try {
-      await video.play();
-      showNote("");
-    } catch {
-      showNote("El navegador bloqueó el audio. Toca el vídeo y vuelve a intentarlo.");
-    }
+// enableSound is the unmuting half of the speaker button, on its own because
+// answering needs it too. It must be called from a click handler: that is where
+// the browser allows audio to start. If it is refused, the element goes back to
+// muted, so the speaker button still offers the thing that did not happen.
+async function enableSound() {
+  video.muted = false;
+  soundBtn.setAttribute("aria-pressed", "true");
+  try {
+    await video.play();
+    return true;
+  } catch {
+    video.muted = true;
+    soundBtn.setAttribute("aria-pressed", "false");
+    return false;
   }
+}
+
+soundBtn.addEventListener("click", async () => {
+  if (!video.muted) {
+    video.muted = true;
+    soundBtn.setAttribute("aria-pressed", "false");
+    return;
+  }
+  if (await enableSound()) showNote("");
+  else showNote("El navegador bloqueó el audio. Toca el vídeo y vuelve a intentarlo.");
 });
 
 fullBtn.addEventListener("click", async () => {
