@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.1] - 2026-12-23
+
+### Security
+
+- Refuse state-changing requests a browser sends on behalf of another site, and
+  forbid framing the page. A `text/plain` form on a hostile page could open the
+  door with the Basic credentials the browser had cached. Advisory
+  GHSA-5whr-m574-w98w. (#64)
+
+### Fixed
+
+- The page rings only for `ringing`: it no longer beeps through an answered
+  call, and a refused Home Assistant token no longer reads as an incoming call.
+  (#59, #65)
+- Requests without credentials no longer count as failed logins. (#61, #67)
+- Device thumbnails skip Home Assistant when there is no token or it has been
+  refused. (#62, #68)
+
+### Changed
+
+- `/api/state` and the event hub share one poll. (#60, #66)
+- The `ENTITY_CAMERA` default is now `camera.doorbell`. (#63, #69)
+- Building from source needs Go 1.25.
+
+### Documentation
+
+- README covers `/api/devices`, `DEVICES`, the go2rtc credentials and the button
+  fallbacks; adds `SECURITY.md`. (#63, #69)
+
+## [0.1.0] - 2026-12-19
+
+First tagged release.
+
+[0.1.1]: https://github.com/gnacho/portero/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/gnacho/portero/releases/tag/v0.1.0
