@@ -359,6 +359,7 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("GET /api/alerts", a.handleAlerts)
+	mux.HandleFunc("GET /api/history", a.handleHistory)
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
 	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
@@ -970,6 +971,45 @@ func (a *app) serveFrame(w http.ResponseWriter, r *http.Request, stream string) 
 	out.URL.RawQuery = url.Values{"src": {stream}}.Encode()
 	w.Header().Set("Cache-Control", "no-store")
 	a.snap.ServeHTTP(w, out)
+}
+
+// handleHistory proxies the device access log, newest first. limit is how many
+// rows to return (1-100, default 20) and major filters by event family
+// (0 = all): card numbers and door actions are read from here.
+func (a *app) handleHistory(w http.ResponseWriter, r *http.Request) {
+	if a.bell == nil {
+		http.Error(w, "history unavailable", http.StatusNotFound)
+		return
+	}
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			http.Error(w, "limit must be 1-100", http.StatusBadRequest)
+			return
+		}
+		limit = n
+	}
+	major := 0
+	if raw := r.URL.Query().Get("major"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 10 {
+			http.Error(w, "major must be 0-10", http.StatusBadRequest)
+			return
+		}
+		major = n
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	hist, err := a.bell.accessHistory(ctx, major, limit)
+	if err != nil {
+		a.log.Warn("access history", "error", err)
+		http.Error(w, "history unavailable", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(hist)
 }
 
 // handleAlerts streams live doorbell events to clients. Unlike /api/events,

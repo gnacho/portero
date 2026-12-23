@@ -323,6 +323,77 @@ func (d *doorbellClient) openAlertStream(ctx context.Context) (*http.Response, e
 	return client.Do(req)
 }
 
+// accessEvent is one row of the device access log. Which fields are present
+// depends on the event: a card read carries cardNo/cardNo name, a door action
+// carries doorNo, a login carries remoteHostAddr.
+type accessEvent struct {
+	Major      int    `json:"major"`
+	Minor      int    `json:"minor"`
+	Time       string `json:"time"`
+	DoorNo     int    `json:"doorNo,omitempty"`
+	CardNo     string `json:"cardNo,omitempty"`
+	Name       string `json:"name,omitempty"`
+	EmployeeNo string `json:"employeeNoString,omitempty"`
+	NetUser    string `json:"netUser,omitempty"`
+	RemoteHost string `json:"remoteHostAddr,omitempty"`
+	SerialNo   int64  `json:"serialNo,omitempty"`
+	Picture    string `json:"pictureURL,omitempty"`
+}
+
+type accessHistory struct {
+	Total  int           `json:"total"`
+	Events []accessEvent `json:"events"`
+}
+
+// accessHistory searches the device access log, newest first. The device has
+// no separate count endpoint on this model: totalMatches comes with the search.
+func (d *doorbellClient) accessHistory(ctx context.Context, major, limit int) (accessHistory, error) {
+	if major < 0 || limit < 1 {
+		return accessHistory{}, errors.New("doorbell: bad history query")
+	}
+	body, err := json.Marshal(map[string]any{
+		"AcsEventCond": map[string]any{
+			"searchID":             "portero",
+			"searchResultPosition": 0,
+			"maxResults":           limit,
+			"major":                major,
+			"minor":                0,
+			"timeReverseOrder":     true,
+		},
+	})
+	if err != nil {
+		return accessHistory{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		d.baseURL+"/ISAPI/AccessControl/AcsEvent?format=json", bytes.NewReader(body))
+	if err != nil {
+		return accessHistory{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return accessHistory{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return accessHistory{}, fmt.Errorf("access history: %s", res.Status)
+	}
+	var raw struct {
+		AcsEvent struct {
+			TotalMatches int           `json:"totalMatches"`
+			InfoList     []accessEvent `json:"InfoList"`
+		} `json:"AcsEvent"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&raw); err != nil {
+		return accessHistory{}, err
+	}
+	events := raw.AcsEvent.InfoList
+	if events == nil {
+		events = []accessEvent{}
+	}
+	return accessHistory{Total: raw.AcsEvent.TotalMatches, Events: events}, nil
+}
+
 // picture asks the doorbell for a still of its main stream. The device serves
 // JPEG straight from ISAPI, so a snapshot does not depend on go2rtc or on Home
 // Assistant being up; the caller falls back to go2rtc when this fails.
