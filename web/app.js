@@ -60,7 +60,11 @@ function writeFlag(key, value) {
 // What to say once the progressive stream actually plays.
 let tcpNote = "";
 
-const IDLE_STATES = new Set(["idle", "unknown", "unavailable", "off"]);
+// The call states that mean something is happening at the door. Listed rather
+// than inferred from "not idle": anything the page does not know, a source that
+// failed or a word a new firmware invents, must not ring the house.
+const RINGING = "ringing";
+const ON_CALL = "oncall";
 
 // Which call states each button means something in. The device accepts answer
 // and cancel over an idle doorbell and happily returns statusCode 1, so without
@@ -350,14 +354,20 @@ async function refreshState() {
     showErrors(data);
     const call = (data.call || "").toLowerCase();
     applyCallState(call);
-    const isRing = !IDLE_STATES.has(call);
-    const wasActive = prevCall !== null && !IDLE_STATES.has(prevCall);
+    const isRing = call === RINGING;
+    const inCall = call === ON_CALL;
+    const wasActive = prevCall === RINGING || prevCall === ON_CALL;
     ringing.hidden = !isRing;
     if (isRing) {
       setStatus("Llamada", "ring");
       if (!document.hidden) startRing();
       if (paused && Date.now() > ringCooldown) connect();
       if (video.muted) showNote("Llamada entrante. Pulsa el altavoz para oír.");
+    } else if (inCall) {
+      // Answered, here or on an indoor station: the ring stops, the video stays.
+      stopRing();
+      setStatus("En llamada", "live");
+      if (paused && Date.now() > ringCooldown) connect();
     } else if (wasActive && paused === false) {
       stopRing();
       stopStream("Llamada terminada");
@@ -371,10 +381,6 @@ async function refreshState() {
     prevCall = call;
     const stamp = new Date(data.updated_at || Date.now());
     meta.textContent = `Portero · ${data.online ? "ok" : "sin respuesta"} · ${stamp.toLocaleTimeString("es-ES")}`;
-    if (openBtn.dataset.pending === "1") {
-      openBtn.dataset.pending = "0";
-      openBtn.disabled = false;
-    }
   } catch (err) {
     // The fetch that failed is the one to this service, not to Home Assistant:
     // the container may be restarting, the tunnel may be down, the phone may

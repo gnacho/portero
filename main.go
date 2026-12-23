@@ -473,7 +473,6 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		mu                  sync.Mutex
 	)
 	fetch := func(entity string, dst *haState) {
-		defer wg.Done()
 		st, err := a.haGet(ctx, entity)
 		mu.Lock()
 		defer mu.Unlock()
@@ -528,7 +527,17 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 			call.State = normaliseCall(raw)
 		}()
 	} else if useHA {
-		go fetch(a.cfg.callState, &call)
+		go func() {
+			defer wg.Done()
+			fetch(a.cfg.callState, &call)
+			// The sensor speaks whatever the integration chose; the clients
+			// only know idle, ringing and onCall, same as the doorbell path.
+			mu.Lock()
+			defer mu.Unlock()
+			if call.State != "unknown" && call.State != "unauthorized" {
+				call.State = normaliseCall(call.State)
+			}
+		}()
 	} else {
 		call.State = unreachable
 	}
@@ -536,12 +545,19 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	// and paint a permanent warning on a page that works perfectly well: the
 	// video comes from go2rtc and the door from the device.
 	if useHA {
-		go fetch(a.cfg.camera, &camera)
-		go fetch(a.cfg.relay, &relay)
+		go func() { defer wg.Done(); fetch(a.cfg.camera, &camera) }()
+		go func() { defer wg.Done(); fetch(a.cfg.relay, &relay) }()
 	} else {
 		camera.State, relay.State = unreachable, unreachable
 	}
 	wg.Wait()
+	// The call state is what both clients ring on, so it only ever carries a
+	// call word or a plain "unknown". A refused token is a condition of its own,
+	// reported in ha_auth below; written here it read as an incoming call and the
+	// page beeped until somebody replaced the token.
+	if call.State == "unauthorized" {
+		call.State = "unknown"
+	}
 	// The journal gets the errors as they are, with the address and entity that
 	// failed. The caller gets what it can act on, which is not the same thing:
 	// three copies of "dial tcp 127.0.0.1:8123" named this deployment's inside
