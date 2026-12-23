@@ -46,6 +46,8 @@ unnecessary, and publishing HA itself is not an option.
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
 | POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open`, `close`, `alwaysOpen`, `resume` |
+| GET | `/api/motion` | basic or bearer | motion detection `{enabled, sensitivity}` (1-6) |
+| PUT | `/api/motion` | basic or admin bearer | change `enabled` and/or `sensitivity`; motion events then arrive on `/api/alerts` |
 | GET | `/api/users` | basic or admin bearer | people on the door station with validity and card numbers |
 | POST | `/api/users` | basic or admin bearer | add a person `{name, employeeNo?, validFrom?, validTo?}` (times `YYYY-MM-DDTHH:MM:SS`) |
 | PUT / DELETE | `/api/users/{id}` | basic or admin bearer | change name/validity, or delete the person and their cards |

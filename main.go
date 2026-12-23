@@ -366,6 +366,8 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
 	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
+	mux.HandleFunc("GET /api/motion", a.handleMotion)
+	mux.HandleFunc("PUT /api/motion", a.adminOnly(a.handleSetMotion))
 	mux.HandleFunc("GET /api/users", a.adminOnly(a.handleListPeople))
 	mux.HandleFunc("POST /api/users", a.adminOnly(a.handleAddPerson))
 	mux.HandleFunc("PUT /api/users/{id}", a.adminOnly(a.handleModifyPerson))
