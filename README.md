@@ -25,8 +25,10 @@ unnecessary, and publishing HA itself is not an option.
   the doorbell's ISAPI channel.
 - The web page closes the stream when the call ends and offers "Ver cámara" to
   reopen it, so no RTSP session stays open while idle.
-- Per-device bearer tokens next to basic auth; SSE events and `/api/talk`
-  require a token.
+- Basic auth for the page and per-device bearer tokens for apps, both accepted
+  on every endpoint except `/healthz`.
+- Extra cameras declared in `DEVICES`, listed by `/api/devices` with a
+  thumbnail each.
 
 ## What it does not do
 
@@ -45,6 +47,8 @@ unnecessary, and publishing HA itself is not an option.
 | POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
 | GET | `/api/snapshot.jpg` | basic or bearer | still frame |
+| GET | `/api/devices` | basic or bearer | doorbell and cameras declared in `DEVICES` |
+| GET | `/api/devices/{id}/snapshot.jpg` | basic or bearer | thumbnail: Home Assistant camera proxy, then a go2rtc frame |
 | GET | `/go2rtc/api/stream.m3u8` | basic or bearer | HLS playlist for a configured stream |
 | GET | `/go2rtc/api/stream.mp4` | basic or bearer | progressive fMP4 of a configured stream |
 | GET | `/go2rtc/api/hls/playlist.m3u8` | basic or bearer | HLS media playlist |
@@ -75,15 +79,18 @@ Environment based. See `deploy/portero.conf.example`.
 | `HA_URL` | `http://127.0.0.1:8123` | Home Assistant base URL |
 | `HA_TOKEN` / `HA_TOKEN_FILE` | required without `DOORBELL_URL` | long-lived access token |
 | `GO2RTC_URL` | `http://127.0.0.1:1984` | go2rtc base URL |
+| `GO2RTC_USER` / `GO2RTC_PASS` | empty | go2rtc API credentials, when it has them |
 | `STREAM` | `hikvision-doorbell` | go2rtc stream name |
 | `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state, audio, answering and door opening |
 | `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
 | `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
 | `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
 | `TRUSTED_PROXIES` | empty | addresses or CIDRs whose `X-Forwarded-For` is believed |
-| `ENTITY_CAMERA` | `camera.192_168_1_114` | camera entity |
+| `DEVICES` | the doorbell only | JSON list of `{"id","name","kind","camera","stream"}`; `kind` is `doorbell` or `camera` |
+| `ENTITY_CAMERA` | `camera.doorbell` | camera entity |
 | `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | fallback call sensor |
 | `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | door relay |
+| `ENTITY_BUTTON_ANSWER` / `_HANGUP` / `_REJECT` | `button.videoportero_*_call` | Home Assistant buttons, used when no `DOORBELL_URL` is set |
 
 With a doorbell configured, the door is opened on the device itself
 (`PUT /ISAPI/AccessControl/RemoteControl/door/1`), which owns the unlock window.
@@ -110,6 +117,13 @@ terminates TLS locally: miss one and the block lands on the hop instead of the
 client, which is every remote user at once. Anything to the left of the first
 untrusted entry is ignored, so a client cannot claim an address by sending its
 own header.
+
+Requests a browser sends on behalf of another site are refused with `403`
+before they reach the doorbell: a hostile page cannot post to `/api/action`
+with the credentials the browser has cached. Apps that send no `Origin` or
+`Sec-Fetch-Site` header are unaffected. Every response also carries a content
+security policy with `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so
+the page cannot be framed and its open button clickjacked.
 
 ## Public exposure
 
