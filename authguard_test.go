@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"net/http"
@@ -196,5 +197,56 @@ func TestWithAuthRefusesAfterTooManyFailures(t *testing.T) {
 	handler.ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Errorf("healthz while blocked = %d, want 200", w.Code)
+	}
+}
+
+// A browser opening the page sends its first requests without credentials and
+// waits for the challenge. Those must get the challenge, and must neither count
+// towards a block nor reach the journal as failed logins.
+func TestWithAuthIgnoresRequestsWithoutCredentials(t *testing.T) {
+	var logged bytes.Buffer
+	a := &app{
+		cfg:   config{authUser: "nacho", authPass: "secret"},
+		log:   slog.New(slog.NewTextHandler(&logged, nil)),
+		guard: newAuthGuard(slog.New(slog.NewTextHandler(&logged, nil)), nil, 3, time.Minute, time.Minute),
+	}
+	handler := a.withAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	call := func(auth func(*http.Request)) int {
+		r := httptest.NewRequest(http.MethodGet, "/styles.css", nil)
+		r.RemoteAddr = "203.0.113.9:40000"
+		if auth != nil {
+			auth(r)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code == http.StatusUnauthorized && w.Header().Get("WWW-Authenticate") == "" {
+			t.Fatal("401 without a challenge: the browser would never ask")
+		}
+		return w.Code
+	}
+
+	for i := range 10 {
+		if got := call(nil); got != http.StatusUnauthorized {
+			t.Fatalf("anonymous request %d = %d, want 401", i+1, got)
+		}
+	}
+	if logged.Len() != 0 {
+		t.Fatalf("anonymous requests were logged:\n%s", logged.String())
+	}
+	if got := call(func(r *http.Request) { r.SetBasicAuth("nacho", "secret") }); got != http.StatusOK {
+		t.Fatalf("real password after anonymous requests = %d, want 200", got)
+	}
+
+	// Wrong credentials still count, a bearer as much as a password.
+	call(func(r *http.Request) { r.SetBasicAuth("nacho", "wrong") })
+	call(func(r *http.Request) { r.Header.Set("Authorization", "Bearer nope") })
+	call(func(r *http.Request) { r.SetBasicAuth("nacho", "wrong") })
+	if got := call(func(r *http.Request) { r.SetBasicAuth("nacho", "secret") }); got != http.StatusTooManyRequests {
+		t.Fatalf("after three wrong credentials = %d, want 429", got)
+	}
+	if !strings.Contains(logged.String(), "failed login") {
+		t.Fatalf("wrong credentials were not logged:\n%s", logged.String())
 	}
 }
