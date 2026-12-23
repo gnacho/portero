@@ -44,6 +44,7 @@ unnecessary, and publishing HA itself is not an option.
 | GET | `/api/state` | basic or bearer | current call, camera and relay state |
 | GET | `/api/events` | basic or bearer | SSE stream of state changes |
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
+| GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
 | POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open` |
 | POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
