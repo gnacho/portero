@@ -391,7 +391,12 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		a.guard.fail(client, r.URL.Path)
+		// A request without credentials is not a guess: it is how every
+		// browser starts, waiting for the challenge to learn the realm. Only
+		// credentials that were presented and refused count and get logged.
+		if r.Header.Get("Authorization") != "" {
+			a.guard.fail(client, r.URL.Path)
+		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	})
