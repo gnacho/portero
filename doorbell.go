@@ -204,7 +204,18 @@ func (d *doorbellClient) closeChannel(ctx context.Context) error {
 // unlock window, so unlike the Home Assistant relay there is no pulse to
 // schedule and nothing left open if this process dies mid-way.
 func (d *doorbellClient) openDoor(ctx context.Context) error {
-	const body = `<RemoteControlDoor><cmd>open</cmd></RemoteControlDoor>`
+	return d.doorCommand(ctx, "open")
+}
+
+// doorCommand sends a remote door command to the station. The device accepts
+// open, close, alwaysOpen (keep it unlocked) and resume (back to normal mode).
+func (d *doorbellClient) doorCommand(ctx context.Context, cmd string) error {
+	switch cmd {
+	case "open", "close", "alwaysOpen", "resume":
+	default:
+		return fmt.Errorf("doorCommand: unknown command %q", cmd)
+	}
+	body := `<RemoteControlDoor><cmd>` + cmd + `</cmd></RemoteControlDoor>`
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
 		d.baseURL+"/ISAPI/AccessControl/RemoteControl/door/1", strings.NewReader(body))
 	if err != nil {
@@ -218,12 +229,12 @@ func (d *doorbellClient) openDoor(ctx context.Context) error {
 	defer res.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("openDoor: %s", res.Status)
+		return fmt.Errorf("doorCommand: %s", res.Status)
 	}
 	// The device answers 200 with an error document when it refuses, so the
 	// status code alone is not enough.
 	if !bytes.Contains(payload, []byte("<statusString>OK</statusString>")) {
-		return fmt.Errorf("openDoor: rejected: %s", strings.TrimSpace(string(payload)))
+		return fmt.Errorf("doorCommand: rejected: %s", strings.TrimSpace(string(payload)))
 	}
 	return nil
 }

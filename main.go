@@ -1162,6 +1162,16 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 			a.fail(w, err)
 			return
 		}
+	case "close", "alwaysOpen", "resume":
+		// Only the doorbell knows these; the Home Assistant relay just pulses.
+		if a.bell == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action needs a configured doorbell"})
+			return
+		}
+		if err := a.bell.doorCommand(r.Context(), body.Action); err != nil {
+			a.fail(w, err)
+			return
+		}
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action"})
 		return
