@@ -308,6 +308,21 @@ func (d *doorbellClient) doorStatus(ctx context.Context) (doorStatus, error) {
 	return out, nil
 }
 
+// openAlertStream starts the device's live event stream. The client has no
+// overall timeout: the response is a long-lived stream and is only closed when
+// ctx is cancelled.
+func (d *doorbellClient) openAlertStream(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		d.baseURL+"/ISAPI/Event/notification/alertStream", nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{
+		Transport: &digest.Transport{Username: d.username, Password: d.password},
+	}
+	return client.Do(req)
+}
+
 // picture asks the doorbell for a still of its main stream. The device serves
 // JPEG straight from ISAPI, so a snapshot does not depend on go2rtc or on Home
 // Assistant being up; the caller falls back to go2rtc when this fails.
