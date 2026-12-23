@@ -18,10 +18,10 @@ import (
 // device has to answer 401 once before serving the real response.
 func fakeDoorbell(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	var seen bool
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !seen {
-			seen = true
+		// Challenge any request without credentials, so the handler is safe
+		// when a poll fires several doorbell reads at once.
+		if r.Header.Get("Authorization") == "" {
 			w.Header().Set("WWW-Authenticate",
 				`Digest realm="test", nonce="abc", qop="auth", algorithm=MD5`)
 			w.WriteHeader(http.StatusUnauthorized)

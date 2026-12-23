@@ -19,6 +19,13 @@ func countingDoorbell(t *testing.T, delay time.Duration) (*httptest.Server, *ato
 	t.Helper()
 	var polls atomic.Int64
 	dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+		// Only callStatus is counted: the same poll asks the doorbell for
+		// caller info and door status too, and those are not what the
+		// shared-poll tests are about.
+		if r.URL.Path != "/ISAPI/VideoIntercom/callStatus" {
+			http.NotFound(w, r)
+			return
+		}
 		polls.Add(1)
 		time.Sleep(delay)
 		fmt.Fprint(w, `{"CallStatus":{"status":"idle"}}`)

@@ -228,6 +228,86 @@ func (d *doorbellClient) openDoor(ctx context.Context) error {
 	return nil
 }
 
+// callerInfo is the address the door station is configured with. The device
+// returns the same shape all day; it only changes when the intercom setup is
+// edited on the unit or in the web UI.
+type callerInfo struct {
+	Building int    `json:"buildingNo"`
+	Floor    int    `json:"floorNo"`
+	Zone     int    `json:"zoneNo"`
+	Unit     int    `json:"unitNo"`
+	Device   int    `json:"devNo"`
+	DevType  int    `json:"devType"`
+	LockNum  int    `json:"lockNum"`
+	Status   string `json:"status"`
+}
+
+// doorStatus is the access controller working status: doorLockStatus is the
+// relay (0 locked, 1 open, 2-4 alarms), doorStatus is the door mode (1 sleep,
+// 2 always open, 3 always locked, 4 controlled) and magneticStatus the door
+// contact (0 closed, 1 open, 2-4 alarms).
+type doorStatus struct {
+	Lock   int    `json:"lock"`
+	Status int    `json:"status"`
+	Magnet int    `json:"magnet"`
+	Net    string `json:"net,omitempty"`
+}
+
+// getJSON reads one ISAPI document with the same digest client the rest of the
+// doorbell calls use.
+func (d *doorbellClient) getJSON(ctx context.Context, path string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", path, res.Status)
+	}
+	return json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(dst)
+}
+
+func (d *doorbellClient) callerInfo(ctx context.Context) (callerInfo, error) {
+	var raw struct {
+		CallerInfo callerInfo `json:"CallerInfo"`
+	}
+	err := d.getJSON(ctx, "/ISAPI/VideoIntercom/callerInfo", &raw)
+	return raw.CallerInfo, err
+}
+
+func (d *doorbellClient) doorStatus(ctx context.Context) (doorStatus, error) {
+	var raw struct {
+		AcsWorkStatus struct {
+			DoorLockStatus []int  `json:"doorLockStatus"`
+			DoorStatus     []int  `json:"doorStatus"`
+			MagneticStatus []int  `json:"magneticStatus"`
+			NetStatus      string `json:"netStatus"`
+		} `json:"AcsWorkStatus"`
+	}
+	if err := d.getJSON(ctx, "/ISAPI/AccessControl/AcsWorkStatus?format=json", &raw); err != nil {
+		return doorStatus{}, err
+	}
+	w := raw.AcsWorkStatus
+	if len(w.DoorLockStatus) == 0 && len(w.DoorStatus) == 0 && len(w.MagneticStatus) == 0 {
+		return doorStatus{}, errors.New("doorbell: empty work status")
+	}
+	out := doorStatus{Net: w.NetStatus}
+	if len(w.DoorLockStatus) > 0 {
+		out.Lock = w.DoorLockStatus[0]
+	}
+	if len(w.DoorStatus) > 0 {
+		out.Status = w.DoorStatus[0]
+	}
+	if len(w.MagneticStatus) > 0 {
+		out.Magnet = w.MagneticStatus[0]
+	}
+	return out, nil
+}
+
 // picture asks the doorbell for a still of its main stream. The device serves
 // JPEG straight from ISAPI, so a snapshot does not depend on go2rtc or on Home
 // Assistant being up; the caller falls back to go2rtc when this fails.

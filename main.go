@@ -520,12 +520,19 @@ type stateResponse struct {
 	// HAAuth is "unauthorized" while Home Assistant refuses the token, so the
 	// page can say what to fix instead of repeating a status code.
 	HAAuth string `json:"ha_auth,omitempty"`
+	// Caller and Door come from the doorbell itself and are omitted when the
+	// unit does not answer them; they are extra detail, not a failing source.
+	Caller *callerInfo `json:"caller,omitempty"`
+	Door   *doorStatus `json:"door,omitempty"`
 }
 
 func (a *app) fetchState(ctx context.Context) stateResponse {
 	var (
 		wg                  sync.WaitGroup
+		detail              sync.WaitGroup
 		call, camera, relay haState
+		caller              *callerInfo
+		door                *doorStatus
 		errs                = make([]string, 0, 3)
 		refused             int
 		mu                  sync.Mutex
@@ -569,6 +576,36 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		tasks += 2
 	}
 	wg.Add(tasks)
+	// Caller info and door status are extra detail for the page, not one of
+	// the sources online is counted from: they are read alongside the poll,
+	// and a unit that refuses them just leaves the two fields out.
+	if a.bell != nil {
+		detail.Add(2)
+		go func() {
+			defer detail.Done()
+			ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
+			defer cancel()
+			info, err := a.bell.callerInfo(ctx)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			caller = &info
+			mu.Unlock()
+		}()
+		go func() {
+			defer detail.Done()
+			ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
+			defer cancel()
+			st, err := a.bell.doorStatus(ctx)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			door = &st
+			mu.Unlock()
+		}()
+	}
 	if a.bell != nil {
 		go func() {
 			defer wg.Done()
@@ -609,6 +646,7 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		camera.State, relay.State = unreachable, unreachable
 	}
 	wg.Wait()
+	detail.Wait()
 	// The call state is what both clients ring on, so it only ever carries a
 	// call word or a plain "unknown". A refused token is a condition of its own,
 	// reported in ha_auth below; written here it read as an incoming call and the
@@ -630,6 +668,8 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		Online:    polled > 0 && len(errs) < polled,
 		UpdatedAt: time.Now().UTC(),
 		Errors:    summariseErrors(errs),
+		Caller:    caller,
+		Door:      door,
 	}
 	// A distinct condition, not a line in errors[]: the page can ask for a new
 	// token instead of showing a raw 401 nobody can act on from there.
