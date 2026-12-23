@@ -104,7 +104,7 @@ func loadConfig() (config, error) {
 		authBlock:  15 * time.Minute,
 		doorUser:   os.Getenv("DOORBELL_USER"),
 		doorPass:   os.Getenv("DOORBELL_PASS"),
-		camera:     env("ENTITY_CAMERA", "camera.192_168_1_114"),
+		camera:     env("ENTITY_CAMERA", "camera.doorbell"),
 		callState:  env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
 		relay:      env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
 		btnAnswer:  env("ENTITY_BUTTON_ANSWER", "button.videoportero_answer_call"),
