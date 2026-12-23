@@ -46,6 +46,12 @@ unnecessary, and publishing HA itself is not an option.
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
 | POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open`, `close`, `alwaysOpen`, `resume` |
+| GET | `/api/users` | basic or admin bearer | people on the door station with validity and card numbers |
+| POST | `/api/users` | basic or admin bearer | add a person `{name, employeeNo?, validFrom?, validTo?}` (times `YYYY-MM-DDTHH:MM:SS`) |
+| PUT / DELETE | `/api/users/{id}` | basic or admin bearer | change name/validity, or delete the person and their cards |
+| POST | `/api/users/{id}/cards` | basic or admin bearer | bind a card `{cardNo}` |
+| DELETE | `/api/cards/{cardNo}` | basic or admin bearer | revoke a card |
+| POST | `/api/cards/capture` | basic or admin bearer | wait (about 10 s) for a card at the station reader and return its number; 408 if none |
 | POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
 | GET | `/api/snapshot.jpg` | basic or bearer | still frame |
@@ -86,6 +92,7 @@ Environment based. See `deploy/portero.conf.example`.
 | `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state, audio, answering and door opening |
 | `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
 | `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
+| `ADMIN_TOKENS` | empty | bearer tokens that can also manage people and cards; a device token cannot |
 | `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
 | `TRUSTED_PROXIES` | empty | addresses or CIDRs whose `X-Forwarded-For` is believed |
 | `DEVICES` | the doorbell only | JSON list of `{"id","name","kind","camera","stream"}`; `kind` is `doorbell` or `camera` |
