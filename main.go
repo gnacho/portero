@@ -366,7 +366,48 @@ func (a *app) handler() http.Handler {
 		static.ServeHTTP(w, r)
 	})
 
-	return a.withAuth(mux)
+	return withSecurityHeaders(sameOriginOnly(a.withAuth(mux)))
+}
+
+// pageCSP is the content security policy for everything this service serves.
+// The page loads its script, styles and icons from here, plays media from here
+// or from a MediaStream, and talks to nothing else. frame-ancestors 'none' is
+// the part that matters most: the page carries a button that opens a street
+// door, and embedded in someone else's site it can be clickjacked.
+const pageCSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
+	"img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; " +
+	"worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; " +
+	"form-action 'self'; frame-ancestors 'none'"
+
+// withSecurityHeaders sets the headers every response carries, errors and the
+// 401 challenge included.
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", pageCSP)
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOriginOnly refuses state-changing requests a browser sends on behalf of
+// another site. Basic credentials are cached by the browser and attached to a
+// cross-site form post like any other request, and /api/action reads the body
+// as JSON whatever its type, so without this a text/plain form on any page the
+// user visits could open the door. Browsers say where a request comes from in
+// Sec-Fetch-Site, or failing that in Origin; the Android app sends neither and
+// is let through, as are GET, HEAD and OPTIONS.
+func sameOriginOnly(next http.Handler) http.Handler {
+	guard := http.NewCrossOriginProtection()
+	guard.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "Petición rechazada: no viene de esta página",
+			"code":  "cross_origin",
+		})
+	}))
+	return guard.Handler(next)
 }
 
 func (a *app) withAuth(next http.Handler) http.Handler {
