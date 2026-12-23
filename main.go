@@ -171,7 +171,19 @@ type app struct {
 	lastErrors string
 	hub        *stateHub
 	haAuth     haAuthState
+
+	// stateMu serialises polls and guards the last result, so concurrent
+	// callers share one round of requests to the doorbell.
+	stateMu sync.Mutex
+	stateAt time.Time
+	stateV  stateResponse
 }
+
+// stateTTL is how long a poll answers for. Just under the hub interval, so the
+// hub always asks afresh and /api/state requests in between reuse its result:
+// a ring still shows within a second, and the doorbell sees one digest
+// handshake per second however many pages and apps are open.
+const stateTTL = 900 * time.Millisecond
 
 // errHAUnauthorized marks a token Home Assistant refuses. A 401 is not
 // transient: retrying it once per second will never succeed, it just fills
@@ -327,7 +339,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		log.Info("trusting forwarded client addresses", "proxies", len(cfg.proxies))
 	}
 
-	a.hub = newStateHub(log, a.fetchState, time.Second)
+	a.hub = newStateHub(log, a.sharedState, time.Second)
 	return a, nil
 }
 
@@ -799,8 +811,24 @@ func (a *app) logStateErrors(errs []string) {
 	a.log.Error("state sources failing", "count", len(errs), "errors", current)
 }
 
+// sharedState returns a poll younger than stateTTL, or runs one. Callers that
+// arrive while a poll is in flight wait for it instead of starting their own.
+// The poll is detached from the caller's context: its result is shared, so one
+// client hanging up must not turn everybody's answer into "unknown". Every
+// request inside it carries its own timeout already.
+func (a *app) sharedState(ctx context.Context) stateResponse {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	if !a.stateAt.IsZero() && time.Since(a.stateAt) < stateTTL {
+		return a.stateV
+	}
+	a.stateV = a.fetchState(context.WithoutCancel(ctx))
+	a.stateAt = time.Now()
+	return a.stateV
+}
+
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, a.fetchState(r.Context()))
+	writeJSON(w, http.StatusOK, a.sharedState(r.Context()))
 }
 
 func (a *app) handleDevices(w http.ResponseWriter, r *http.Request) {
