@@ -851,18 +851,28 @@ func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	if device.Camera != "" {
+	// Home Assistant is only asked with a token it has not refused lately:
+	// the page loads every thumbnail on a timer, and a revoked token would
+	// otherwise cost one 401 per device per refresh.
+	if device.Camera != "" && a.cfg.haToken != "" && a.haAuth.allowed(time.Now()) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 			a.cfg.haURL+"/api/camera_proxy/"+url.PathEscape(device.Camera), nil)
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+a.cfg.haToken)
 			if res, err := a.client.Do(req); err == nil {
 				defer res.Body.Close()
-				if res.StatusCode == http.StatusOK {
+				switch res.StatusCode {
+				case http.StatusOK:
+					a.haAuth.accept()
 					w.Header().Set("Content-Type", "image/jpeg")
 					w.Header().Set("Cache-Control", "no-store")
 					_, _ = io.Copy(w, io.LimitReader(res.Body, 8<<20))
 					return
+				case http.StatusUnauthorized, http.StatusForbidden:
+					if a.haAuth.reject(time.Now()) {
+						a.log.Error("home assistant rejected the token, parking it",
+							"status", res.Status, "retry_in", haRetryAfter)
+					}
 				}
 			}
 		}
