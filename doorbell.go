@@ -51,8 +51,14 @@ func newDoorbellClient(baseURL, username, password string) *doorbellClient {
 // newClient builds a one-shot digest client. The device rejects a nonce reused
 // across requests, so every poll negotiates its own challenge.
 func (d *doorbellClient) newClient() *http.Client {
+	return d.clientWithTimeout(5 * time.Second)
+}
+
+// clientWithTimeout is newClient for the few calls that legitimately wait on
+// the device, such as a card capture that lasts until a card is presented.
+func (d *doorbellClient) clientWithTimeout(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: timeout,
 		Transport: &digest.Transport{
 			Username:  d.username,
 			Password:  d.password,

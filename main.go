@@ -54,23 +54,25 @@ type config struct {
 	authUser   string
 	authPass   string
 	tokens     []string
-	doorURL    string
-	devicesRaw string
-	talkMax    time.Duration
-	doorUser   string
-	doorPass   string
-	camera     string
-	callState  string
-	relay      string
-	btnAnswer  string
-	btnHangup  string
-	btnReject  string
-	openPulse  time.Duration
-	pollTimout time.Duration
-	proxies    []*net.IPNet
-	authLimit  int
-	authWindow time.Duration
-	authBlock  time.Duration
+	// adminTokens may also manage people and cards on the door station.
+	adminTokens []string
+	doorURL     string
+	devicesRaw  string
+	talkMax     time.Duration
+	doorUser    string
+	doorPass    string
+	camera      string
+	callState   string
+	relay       string
+	btnAnswer   string
+	btnHangup   string
+	btnReject   string
+	openPulse   time.Duration
+	pollTimout  time.Duration
+	proxies     []*net.IPNet
+	authLimit   int
+	authWindow  time.Duration
+	authBlock   time.Duration
 }
 
 func env(key, fallback string) string {
@@ -86,32 +88,33 @@ func (c config) doorbellConfigured() bool {
 
 func loadConfig() (config, error) {
 	c := config{
-		listen:     env("LISTEN", ":8098"),
-		haURL:      strings.TrimRight(env("HA_URL", "http://127.0.0.1:8123"), "/"),
-		haToken:    os.Getenv("HA_TOKEN"),
-		go2rtcURL:  strings.TrimRight(env("GO2RTC_URL", "http://127.0.0.1:1984"), "/"),
-		go2rtcUser: os.Getenv("GO2RTC_USER"),
-		go2rtcPass: os.Getenv("GO2RTC_PASS"),
-		stream:     env("STREAM", "hikvision-doorbell"),
-		authUser:   os.Getenv("AUTH_USER"),
-		authPass:   os.Getenv("AUTH_PASS"),
-		tokens:     splitTokens(os.Getenv("DEVICE_TOKENS")),
-		doorURL:    strings.TrimRight(env("DOORBELL_URL", ""), "/"),
-		devicesRaw: os.Getenv("DEVICES"),
-		talkMax:    120 * time.Second,
-		authLimit:  10,
-		authWindow: 5 * time.Minute,
-		authBlock:  15 * time.Minute,
-		doorUser:   os.Getenv("DOORBELL_USER"),
-		doorPass:   os.Getenv("DOORBELL_PASS"),
-		camera:     env("ENTITY_CAMERA", "camera.doorbell"),
-		callState:  env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
-		relay:      env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
-		btnAnswer:  env("ENTITY_BUTTON_ANSWER", "button.videoportero_answer_call"),
-		btnHangup:  env("ENTITY_BUTTON_HANGUP", "button.videoportero_hangup_call"),
-		btnReject:  env("ENTITY_BUTTON_REJECT", "button.videoportero_reject_call"),
-		openPulse:  700 * time.Millisecond,
-		pollTimout: 8 * time.Second,
+		listen:      env("LISTEN", ":8098"),
+		haURL:       strings.TrimRight(env("HA_URL", "http://127.0.0.1:8123"), "/"),
+		haToken:     os.Getenv("HA_TOKEN"),
+		go2rtcURL:   strings.TrimRight(env("GO2RTC_URL", "http://127.0.0.1:1984"), "/"),
+		go2rtcUser:  os.Getenv("GO2RTC_USER"),
+		go2rtcPass:  os.Getenv("GO2RTC_PASS"),
+		stream:      env("STREAM", "hikvision-doorbell"),
+		authUser:    os.Getenv("AUTH_USER"),
+		authPass:    os.Getenv("AUTH_PASS"),
+		tokens:      splitTokens(os.Getenv("DEVICE_TOKENS")),
+		adminTokens: splitTokens(os.Getenv("ADMIN_TOKENS")),
+		doorURL:     strings.TrimRight(env("DOORBELL_URL", ""), "/"),
+		devicesRaw:  os.Getenv("DEVICES"),
+		talkMax:     120 * time.Second,
+		authLimit:   10,
+		authWindow:  5 * time.Minute,
+		authBlock:   15 * time.Minute,
+		doorUser:    os.Getenv("DOORBELL_USER"),
+		doorPass:    os.Getenv("DOORBELL_PASS"),
+		camera:      env("ENTITY_CAMERA", "camera.doorbell"),
+		callState:   env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
+		relay:       env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
+		btnAnswer:   env("ENTITY_BUTTON_ANSWER", "button.videoportero_answer_call"),
+		btnHangup:   env("ENTITY_BUTTON_HANGUP", "button.videoportero_hangup_call"),
+		btnReject:   env("ENTITY_BUTTON_REJECT", "button.videoportero_reject_call"),
+		openPulse:   700 * time.Millisecond,
+		pollTimout:  8 * time.Second,
 	}
 	if c.haToken == "" {
 		if path := os.Getenv("HA_TOKEN_FILE"); path != "" {
@@ -363,6 +366,13 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
 	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
+	mux.HandleFunc("GET /api/users", a.adminOnly(a.handleListPeople))
+	mux.HandleFunc("POST /api/users", a.adminOnly(a.handleAddPerson))
+	mux.HandleFunc("PUT /api/users/{id}", a.adminOnly(a.handleModifyPerson))
+	mux.HandleFunc("DELETE /api/users/{id}", a.adminOnly(a.handleDeletePerson))
+	mux.HandleFunc("POST /api/users/{id}/cards", a.adminOnly(a.handleAddCard))
+	mux.HandleFunc("DELETE /api/cards/{card}", a.adminOnly(a.handleDeleteCard))
+	mux.HandleFunc("POST /api/cards/capture", a.adminOnly(a.handleCaptureCard))
 	mux.HandleFunc("POST /api/talk", a.handleTalk)
 	mux.Handle("POST /api/webrtc", a.whep)
 	mux.HandleFunc("GET /api/snapshot.jpg", a.handleSnapshot)
@@ -462,9 +472,11 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 func (a *app) authorized(r *http.Request) bool {
 	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
 		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
-		for _, want := range a.cfg.tokens {
-			if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
-				return true
+		for _, list := range [][]string{a.cfg.tokens, a.cfg.adminTokens} {
+			for _, want := range list {
+				if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+					return true
+				}
 			}
 		}
 		return false
