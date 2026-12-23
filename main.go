@@ -848,6 +848,11 @@ func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown device", http.StatusNotFound)
 		return
 	}
+	// The doorbell serves its own still, which is the freshest and cheapest
+	// answer for it; the other sources stay for cameras and as a fallback.
+	if device.Kind == "doorbell" && a.writeDoorbellPicture(w, r) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
@@ -887,7 +892,31 @@ func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // handleSnapshot is the single-doorbell endpoint the page and the app still use.
 func (a *app) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	if a.writeDoorbellPicture(w, r) {
+		return
+	}
 	a.serveFrame(w, r, a.cfg.stream)
+}
+
+// writeDoorbellPicture answers with a still from the doorbell itself when one
+// is configured and can produce it, and reports whether it did. Any failure is
+// left to the caller's usual source, so a unit without the picture endpoint or
+// a moment of trouble at the device changes nothing for the page.
+func (a *app) writeDoorbellPicture(w http.ResponseWriter, r *http.Request) bool {
+	if a.bell == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	data, err := a.bell.picture(ctx)
+	if err != nil {
+		a.log.Debug("no picture from the doorbell, falling back", "error", err)
+		return false
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
+	return true
 }
 
 // serveFrame asks go2rtc for a still of a stream named here, not by the caller:

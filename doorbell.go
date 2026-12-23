@@ -228,6 +228,33 @@ func (d *doorbellClient) openDoor(ctx context.Context) error {
 	return nil
 }
 
+// picture asks the doorbell for a still of its main stream. The device serves
+// JPEG straight from ISAPI, so a snapshot does not depend on go2rtc or on Home
+// Assistant being up; the caller falls back to go2rtc when this fails.
+func (d *doorbellClient) picture(ctx context.Context) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		d.baseURL+"/ISAPI/Streaming/channels/101/picture?snapShotImageType=JPEG", nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := d.newClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("picture: %s", res.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if kind := http.DetectContentType(body); !strings.HasPrefix(kind, "image/") {
+		return nil, fmt.Errorf("picture: not an image (%s)", kind)
+	}
+	return body, nil
+}
+
 // callSignal sends an answer or cancel command. The Home Assistant add-on fails
 // on this unit, but the device accepts the ISAPI call directly.
 func (d *doorbellClient) callSignal(ctx context.Context, cmd string) error {
