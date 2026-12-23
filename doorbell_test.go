@@ -330,3 +330,36 @@ func TestDoorbellCallSignalRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestDoorbellDoorCommands(t *testing.T) {
+	for _, cmd := range []string{"close", "alwaysOpen", "resume"} {
+		var got string
+		dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			got = string(body)
+			fmt.Fprint(w, `<ResponseStatus><statusString>OK</statusString></ResponseStatus>`)
+		})
+		bell := newDoorbellClient(dev.URL, "admin", "secret")
+		if err := bell.doorCommand(context.Background(), cmd); err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		if !strings.Contains(got, "<cmd>"+cmd+"</cmd>") {
+			t.Errorf("%s: body = %q", cmd, got)
+		}
+		dev.Close()
+	}
+	bell := newDoorbellClient("http://127.0.0.1:1", "admin", "secret")
+	if err := bell.doorCommand(context.Background(), "bogus"); err == nil {
+		t.Fatal("bogus command accepted")
+	}
+}
+
+func TestActionDoorCommandsNeedADoorbell(t *testing.T) {
+	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for _, action := range []string{"close", "alwaysOpen", "resume"} {
+		rec := postAction(t, a, action)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", action, rec.Code)
+		}
+	}
+}
