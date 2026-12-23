@@ -63,6 +63,7 @@ func testApp(t *testing.T, ha *fakeHA, devices string) *app {
 	a, err := newApp(config{
 		listen:     "127.0.0.1:0",
 		haURL:      ha.srv.URL,
+		haToken:    "ha-tok",
 		go2rtcURL:  ha.srv.URL,
 		stream:     "s1",
 		camera:     "camera.door",
