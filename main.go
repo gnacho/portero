@@ -163,6 +163,7 @@ type app struct {
 	snap    *httputil.ReverseProxy
 	media   *httputil.ReverseProxy
 	bell    *doorbellClient
+	alerts  *alertHub
 	guard   *authGuard
 	devices []Device
 	streams map[string]bool
@@ -329,6 +330,7 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 
 	if cfg.doorbellConfigured() {
 		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
+		a.alerts = newAlertHub(log, a.bell)
 		log.Info("call status from the doorbell", "url", cfg.doorURL)
 	} else {
 		log.Info("call status from Home Assistant", "entity", cfg.callState)
@@ -356,6 +358,7 @@ func (a *app) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
+	mux.HandleFunc("GET /api/alerts", a.handleAlerts)
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
 	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
@@ -967,6 +970,53 @@ func (a *app) serveFrame(w http.ResponseWriter, r *http.Request, stream string) 
 	out.URL.RawQuery = url.Values{"src": {stream}}.Encode()
 	w.Header().Set("Cache-Control", "no-store")
 	a.snap.ServeHTTP(w, out)
+}
+
+// handleAlerts streams live doorbell events to clients. Unlike /api/events,
+// which carries the call state a client rings on, each message here is a
+// discrete event (door opened, card, motion...) read from alertStream.
+func (a *app) handleAlerts(w http.ResponseWriter, r *http.Request) {
+	if a.alerts == nil {
+		http.Error(w, "alerts unavailable", http.StatusNotFound)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	a.log.Info("alert subscriber connected", "remote", r.RemoteAddr)
+	alerts, cancel := a.alerts.subscribe()
+	defer func() {
+		a.log.Info("alert subscriber gone", "remote", r.RemoteAddr)
+		cancel()
+	}()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case alert := <-alerts:
+			payload, err := json.Marshal(alert)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(w, "data: %s\n\n", payload)
+			flusher.Flush()
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {

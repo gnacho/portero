@@ -43,6 +43,7 @@ unnecessary, and publishing HA itself is not an option.
 | GET | `/healthz` | none | liveness |
 | GET | `/api/state` | basic or bearer | current call, camera and relay state |
 | GET | `/api/events` | basic or bearer | SSE stream of state changes |
+| GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open` |
 | POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
