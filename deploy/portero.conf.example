@@ -25,3 +25,11 @@ ENTITY_RELAY=switch.videoportero_door_1_relay
 ENTITY_BUTTON_ANSWER=button.videoportero_answer_call
 ENTITY_BUTTON_HANGUP=button.videoportero_hangup_call
 ENTITY_BUTTON_REJECT=button.videoportero_reject_call
+
+# Fermax Wi-Box door (one server per door). With WIBOX_URL set, the doorbell,
+# Home Assistant entities and relay above are not used.
+#WIBOX_URL=http://192.0.2.30:8087
+#WIBOX_TOKEN_FILE=/etc/portero/wibox.token
+#WIBOX_SNAPSHOT_FILE=/var/lib/portero-wibox/last.jpg
+#STREAM=wibox
+#DEVICES=[{"id":"wibox","name":"Wi-Box","kind":"doorbell","stream":"wibox"}]
