@@ -42,13 +42,16 @@ unnecessary, and publishing HA itself is not an option.
 |---|---|---|---|
 | GET | `/healthz` | none | liveness |
 | GET | `/api/state` | basic or bearer | current call, camera and relay state |
-| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision`, `home_assistant` or `fermax_wibox`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `cards`, `wake`) and whether the token is `admin` |
+| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision`, `home_assistant` or `fermax_wibox`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `audio`, `cards`, `wake`) and whether the token is `admin` |
 | GET | `/api/events` | basic or bearer | SSE stream of state changes |
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
 | POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open`, `close`, `alwaysOpen`, `resume`; a Wi-Box door takes `open` and `open_when_awake` |
 | GET | `/api/motion` | basic or bearer | motion detection `{enabled, sensitivity}` (1-6) |
 | PUT | `/api/motion` | basic or admin bearer | change `enabled` and/or `sensitivity`; motion events then arrive on `/api/alerts` |
+| GET | `/api/audio` | basic or bearer | station volumes `{speaker, talk, microphone}` (0-10) |
+| PUT | `/api/audio` | basic or admin bearer | change any of `speaker` (chime and prompts), `talk` (speaker while talking), `microphone` |
+| GET | `/api/info` | basic or bearer | `{version, type, model, firmware}`; model and firmware only with a reachable station |
 | GET | `/api/users` | basic or admin bearer | people on the door station with validity and card numbers |
 | POST | `/api/users` | basic or admin bearer | add a person `{name, employeeNo?, validFrom?, validTo?}` (times `YYYY-MM-DDTHH:MM:SS`) |
 | PUT / DELETE | `/api/users/{id}` | basic or admin bearer | change name/validity, or delete the person and their cards |

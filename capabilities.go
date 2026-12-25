@@ -16,6 +16,7 @@ const (
 	capHistory   = "history"    // the station's access log
 	capMotion    = "motion"     // motion detection switch and sensitivity
 	capCards     = "cards"      // people and cards (admin tokens only)
+	capAudio     = "audio"      // station speaker, talk and microphone volumes
 	capWake      = "wake"       // the door sleeps and must wake up first
 )
 
@@ -53,7 +54,7 @@ func (a *app) capabilities(admin bool) capabilities {
 	add(len(a.streams) > 0, capVideo, capListen)
 	add(bell, capTalk)
 	add(bell || a.cfg.btnAnswer != "", capAnswer)
-	add(bell, capHistory, capMotion)
+	add(bell, capHistory, capMotion, capAudio)
 	add(bell && admin, capCards)
 	return out
 }
