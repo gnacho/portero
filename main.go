@@ -360,6 +360,7 @@ func (a *app) handler() http.Handler {
 		fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("GET /api/state", a.handleState)
+	mux.HandleFunc("GET /api/capabilities", a.handleCapabilities)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("GET /api/alerts", a.handleAlerts)
 	mux.HandleFunc("GET /api/history", a.handleHistory)
