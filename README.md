@@ -42,6 +42,7 @@ unnecessary, and publishing HA itself is not an option.
 |---|---|---|---|
 | GET | `/healthz` | none | liveness |
 | GET | `/api/state` | basic or bearer | current call, camera and relay state |
+| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision` or `home_assistant`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `cards`) and whether the token is `admin` |
 | GET | `/api/events` | basic or bearer | SSE stream of state changes |
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
