@@ -16,11 +16,13 @@ const (
 	capHistory   = "history"    // the station's access log
 	capMotion    = "motion"     // motion detection switch and sensitivity
 	capCards     = "cards"      // people and cards (admin tokens only)
+	capWake      = "wake"       // the door sleeps and must wake up first
 )
 
 type capabilities struct {
 	// Type is the kind of door: "hikvision" talks to the station directly,
-	// "home_assistant" goes through Home Assistant entities.
+	// "home_assistant" goes through Home Assistant entities and
+	// "fermax_wibox" through wibox-daemon.
 	Type         string   `json:"type"`
 	Capabilities []string `json:"capabilities"`
 	// Admin tells the app this token may manage people, cards and motion.
@@ -33,6 +35,13 @@ func (a *app) capabilities(admin bool) capabilities {
 		if ok {
 			out.Capabilities = append(out.Capabilities, names...)
 		}
+	}
+	if a.wibox != nil {
+		// No ring, talk, cards or log: wibox-daemon cannot tell any of them.
+		out.Type = "fermax_wibox"
+		out.Capabilities = []string{capOpen, capWake}
+		add(len(a.streams) > 0, capVideo, capListen)
+		return out
 	}
 	bell := a.bell != nil
 	if bell {

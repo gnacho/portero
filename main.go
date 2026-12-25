@@ -73,6 +73,11 @@ type config struct {
 	authLimit   int
 	authWindow  time.Duration
 	authBlock   time.Duration
+	// A Fermax Wi-Box door is served through wibox-daemon when wiboxURL is set.
+	wiboxURL      string
+	wiboxToken    string
+	wiboxDevice   string
+	wiboxSnapFile string
 }
 
 func env(key, fallback string) string {
@@ -88,33 +93,37 @@ func (c config) doorbellConfigured() bool {
 
 func loadConfig() (config, error) {
 	c := config{
-		listen:      env("LISTEN", ":8098"),
-		haURL:       strings.TrimRight(env("HA_URL", "http://127.0.0.1:8123"), "/"),
-		haToken:     os.Getenv("HA_TOKEN"),
-		go2rtcURL:   strings.TrimRight(env("GO2RTC_URL", "http://127.0.0.1:1984"), "/"),
-		go2rtcUser:  os.Getenv("GO2RTC_USER"),
-		go2rtcPass:  os.Getenv("GO2RTC_PASS"),
-		stream:      env("STREAM", "hikvision-doorbell"),
-		authUser:    os.Getenv("AUTH_USER"),
-		authPass:    os.Getenv("AUTH_PASS"),
-		tokens:      splitTokens(os.Getenv("DEVICE_TOKENS")),
-		adminTokens: splitTokens(os.Getenv("ADMIN_TOKENS")),
-		doorURL:     strings.TrimRight(env("DOORBELL_URL", ""), "/"),
-		devicesRaw:  os.Getenv("DEVICES"),
-		talkMax:     120 * time.Second,
-		authLimit:   10,
-		authWindow:  5 * time.Minute,
-		authBlock:   15 * time.Minute,
-		doorUser:    os.Getenv("DOORBELL_USER"),
-		doorPass:    os.Getenv("DOORBELL_PASS"),
-		camera:      env("ENTITY_CAMERA", "camera.doorbell"),
-		callState:   env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
-		relay:       env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
-		btnAnswer:   env("ENTITY_BUTTON_ANSWER", "button.videoportero_answer_call"),
-		btnHangup:   env("ENTITY_BUTTON_HANGUP", "button.videoportero_hangup_call"),
-		btnReject:   env("ENTITY_BUTTON_REJECT", "button.videoportero_reject_call"),
-		openPulse:   700 * time.Millisecond,
-		pollTimout:  8 * time.Second,
+		listen:        env("LISTEN", ":8098"),
+		haURL:         strings.TrimRight(env("HA_URL", "http://127.0.0.1:8123"), "/"),
+		haToken:       os.Getenv("HA_TOKEN"),
+		go2rtcURL:     strings.TrimRight(env("GO2RTC_URL", "http://127.0.0.1:1984"), "/"),
+		go2rtcUser:    os.Getenv("GO2RTC_USER"),
+		go2rtcPass:    os.Getenv("GO2RTC_PASS"),
+		stream:        env("STREAM", "hikvision-doorbell"),
+		authUser:      os.Getenv("AUTH_USER"),
+		authPass:      os.Getenv("AUTH_PASS"),
+		tokens:        splitTokens(os.Getenv("DEVICE_TOKENS")),
+		adminTokens:   splitTokens(os.Getenv("ADMIN_TOKENS")),
+		doorURL:       strings.TrimRight(env("DOORBELL_URL", ""), "/"),
+		devicesRaw:    os.Getenv("DEVICES"),
+		talkMax:       120 * time.Second,
+		authLimit:     10,
+		authWindow:    5 * time.Minute,
+		authBlock:     15 * time.Minute,
+		doorUser:      os.Getenv("DOORBELL_USER"),
+		doorPass:      os.Getenv("DOORBELL_PASS"),
+		camera:        env("ENTITY_CAMERA", "camera.doorbell"),
+		callState:     env("ENTITY_CALL_STATE", "sensor.videoportero_call_state_2"),
+		relay:         env("ENTITY_RELAY", "switch.videoportero_door_1_relay"),
+		btnAnswer:     env("ENTITY_BUTTON_ANSWER", "button.videoportero_answer_call"),
+		btnHangup:     env("ENTITY_BUTTON_HANGUP", "button.videoportero_hangup_call"),
+		btnReject:     env("ENTITY_BUTTON_REJECT", "button.videoportero_reject_call"),
+		wiboxURL:      strings.TrimRight(env("WIBOX_URL", ""), "/"),
+		wiboxToken:    os.Getenv("WIBOX_TOKEN"),
+		wiboxDevice:   os.Getenv("WIBOX_DEVICE"),
+		wiboxSnapFile: os.Getenv("WIBOX_SNAPSHOT_FILE"),
+		openPulse:     700 * time.Millisecond,
+		pollTimout:    8 * time.Second,
 	}
 	if c.haToken == "" {
 		if path := os.Getenv("HA_TOKEN_FILE"); path != "" {
@@ -125,10 +134,26 @@ func loadConfig() (config, error) {
 			c.haToken = strings.TrimSpace(string(raw))
 		}
 	}
+	if path := os.Getenv("WIBOX_TOKEN_FILE"); c.wiboxToken == "" && path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return c, fmt.Errorf("read WIBOX_TOKEN_FILE: %w", err)
+		}
+		c.wiboxToken = strings.TrimSpace(string(raw))
+	}
+	if c.wiboxURL != "" {
+		if c.wiboxToken == "" {
+			return c, errors.New("WIBOX_TOKEN or WIBOX_TOKEN_FILE is required with WIBOX_URL")
+		}
+		if _, err := url.Parse(c.wiboxURL); err != nil {
+			return c, fmt.Errorf("WIBOX_URL: %w", err)
+		}
+	}
 	// With a doorbell reachable over ISAPI nothing needs Home Assistant: call
-	// status, answering and the door itself all go straight to the device.
-	if c.haToken == "" && !c.doorbellConfigured() {
-		return c, errors.New("HA_TOKEN or HA_TOKEN_FILE is required without DOORBELL_URL")
+	// status, answering and the door itself all go straight to the device. A
+	// Wi-Box door goes through wibox-daemon, so it does not need it either.
+	if c.haToken == "" && !c.doorbellConfigured() && c.wiboxURL == "" {
+		return c, errors.New("HA_TOKEN or HA_TOKEN_FILE is required without DOORBELL_URL or WIBOX_URL")
 	}
 	if _, err := url.Parse(c.haURL); err != nil {
 		return c, fmt.Errorf("bad HA_URL: %w", err)
@@ -166,6 +191,7 @@ type app struct {
 	snap    *httputil.ReverseProxy
 	media   *httputil.ReverseProxy
 	bell    *doorbellClient
+	wibox   *wiboxClient
 	alerts  *alertHub
 	guard   *authGuard
 	devices []Device
@@ -331,7 +357,10 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 	}
 	log.Info("devices", "count", len(devices), "streams", len(a.streams))
 
-	if cfg.doorbellConfigured() {
+	if cfg.wiboxURL != "" {
+		a.wibox = newWiboxClient(cfg.wiboxURL, cfg.wiboxToken, cfg.wiboxDevice, cfg.wiboxSnapFile, transport, log)
+		log.Info("Fermax Wi-Box door through wibox-daemon", "url", cfg.wiboxURL)
+	} else if cfg.doorbellConfigured() {
 		a.bell = newDoorbellClient(cfg.doorURL, cfg.doorUser, cfg.doorPass)
 		a.alerts = newAlertHub(log, a.bell)
 		log.Info("call status from the doorbell", "url", cfg.doorURL)
@@ -543,6 +572,8 @@ type stateResponse struct {
 	// unit does not answer them; they are extra detail, not a failing source.
 	Caller *callerInfo `json:"caller,omitempty"`
 	Door   *doorStatus `json:"door,omitempty"`
+	// Wibox is the sleep and open state of a Fermax Wi-Box door.
+	Wibox *wiboxState `json:"wibox,omitempty"`
 }
 
 func (a *app) fetchState(ctx context.Context) stateResponse {
@@ -886,7 +917,11 @@ func (a *app) sharedState(ctx context.Context) stateResponse {
 	if !a.stateAt.IsZero() && time.Since(a.stateAt) < stateTTL {
 		return a.stateV
 	}
-	a.stateV = a.fetchState(context.WithoutCancel(ctx))
+	if a.wibox != nil {
+		a.stateV = a.wibox.state(context.WithoutCancel(ctx))
+	} else {
+		a.stateV = a.fetchState(context.WithoutCancel(ctx))
+	}
 	a.stateAt = time.Now()
 	return a.stateV
 }
@@ -905,6 +940,10 @@ func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
 	device, ok := a.findDevice(r.PathValue("id"))
 	if !ok {
 		http.Error(w, "unknown device", http.StatusNotFound)
+		return
+	}
+	if a.wibox != nil && device.Kind == "doorbell" {
+		a.wibox.serveImage(w, r)
 		return
 	}
 	// The doorbell serves its own still, which is the freshest and cheapest
@@ -951,6 +990,10 @@ func (a *app) handleDeviceSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // handleSnapshot is the single-doorbell endpoint the page and the app still use.
 func (a *app) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	if a.wibox != nil {
+		a.wibox.serveImage(w, r)
+		return
+	}
 	if a.writeDoorbellPicture(w, r) {
 		return
 	}
@@ -1156,6 +1199,10 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
 		return
 	}
+	if a.wibox != nil {
+		a.handleWiboxAction(w, r, body.Action)
+		return
+	}
 	switch body.Action {
 	case "answer":
 		if err := a.callCommand(r.Context(), a.cfg.btnAnswer, "answer"); err != nil {
@@ -1216,6 +1263,14 @@ func describeFailure(err error) (status int, code, message string) {
 		// The device answered, promptly and correctly. Not our fault, and the
 		// caller can do something about it: wait, or tell the other person.
 		return http.StatusConflict, "channel_busy", "Ya hay alguien hablando por el portero"
+	case errors.Is(err, errWiboxAsleep):
+		return http.StatusConflict, "asleep", "El portero está dormido"
+	case errors.Is(err, errWiboxCooldown):
+		return http.StatusTooManyRequests, "cooldown", "Se acaba de abrir: espera unos segundos"
+	case errors.Is(err, errWiboxUnauthorized):
+		return http.StatusBadGateway, "wibox_unauthorized", "El servidor no tiene permiso en wibox-daemon. Revisa su token."
+	case errors.Is(err, errWiboxCloud):
+		return http.StatusBadGateway, "cloud", "La nube de Fermax no responde"
 	case errors.Is(err, errHAUnauthorized):
 		return http.StatusBadGateway, "ha_unauthorized", "El servidor no tiene permiso en Home Assistant. Revisa su token."
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), isTimeout(err):
@@ -1375,11 +1430,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go func() {
-		reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		a.reconcileRelay(reconcileCtx)
-	}()
+	if a.wibox == nil {
+		go func() {
+			reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			a.reconcileRelay(reconcileCtx)
+		}()
+	}
 
 	go func() {
 		log.Info("listening", "addr", cfg.listen, "stream", cfg.stream, "version", version)

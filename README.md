@@ -42,11 +42,11 @@ unnecessary, and publishing HA itself is not an option.
 |---|---|---|---|
 | GET | `/healthz` | none | liveness |
 | GET | `/api/state` | basic or bearer | current call, camera and relay state |
-| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision` or `home_assistant`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `cards`) and whether the token is `admin` |
+| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision`, `home_assistant` or `fermax_wibox`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `cards`, `wake`) and whether the token is `admin` |
 | GET | `/api/events` | basic or bearer | SSE stream of state changes |
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
-| POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open`, `close`, `alwaysOpen`, `resume` |
+| POST | `/api/action` | basic or bearer | `answer`, `hangup`, `reject`, `open`, `close`, `alwaysOpen`, `resume`; a Wi-Box door takes `open` and `open_when_awake` |
 | GET | `/api/motion` | basic or bearer | motion detection `{enabled, sensitivity}` (1-6) |
 | PUT | `/api/motion` | basic or admin bearer | change `enabled` and/or `sensitivity`; motion events then arrive on `/api/alerts` |
 | GET | `/api/users` | basic or admin bearer | people on the door station with validity and card numbers |
@@ -88,7 +88,7 @@ Environment based. See `deploy/portero.conf.example`.
 |---|---|---|
 | `LISTEN` | `:8098` | listen address |
 | `HA_URL` | `http://127.0.0.1:8123` | Home Assistant base URL |
-| `HA_TOKEN` / `HA_TOKEN_FILE` | required without `DOORBELL_URL` | long-lived access token |
+| `HA_TOKEN` / `HA_TOKEN_FILE` | required without `DOORBELL_URL` or `WIBOX_URL` | long-lived access token |
 | `GO2RTC_URL` | `http://127.0.0.1:1984` | go2rtc base URL |
 | `GO2RTC_USER` / `GO2RTC_PASS` | empty | go2rtc API credentials, when it has them |
 | `STREAM` | `hikvision-doorbell` | go2rtc stream name |
@@ -103,6 +103,30 @@ Environment based. See `deploy/portero.conf.example`.
 | `ENTITY_CALL_STATE` | `sensor.videoportero_call_state_2` | fallback call sensor |
 | `ENTITY_RELAY` | `switch.videoportero_door_1_relay` | door relay |
 | `ENTITY_BUTTON_ANSWER` / `_HANGUP` / `_REJECT` | `button.videoportero_*_call` | Home Assistant buttons, used when no `DOORBELL_URL` is set |
+| `WIBOX_URL` | empty | wibox-daemon base URL (`http://<haos>:8087`); turns this server into a Fermax Wi-Box door |
+| `WIBOX_TOKEN` / `WIBOX_TOKEN_FILE` | required with `WIBOX_URL` | wibox-daemon `api_token`; it never leaves this server |
+| `WIBOX_DEVICE` | the daemon's own | Wi-Box device id, when the daemon knows more than one |
+| `WIBOX_SNAPSHOT_FILE` | empty | where to keep the last real picture across restarts |
+
+### Fermax Wi-Box door
+
+With `WIBOX_URL` set, the server speaks to [wibox-daemon](https://github.com/gnacho/wibox-daemon)
+instead of a Hikvision station or Home Assistant. Run one server per door: the
+app treats each server as one door with its own capabilities.
+
+- `/api/state` stays `idle` (the daemon cannot tell a ring) and adds
+  `wibox: {awake, checked_at, cloud_ok, live, opening, last_open, image_at}`.
+  `awake` is the vendor cloud's last check, so it can lag by minutes.
+- `open` opens only if the doorbell is awake and answers `409 asleep` otherwise.
+  `open_when_awake` answers `202` and waits in the background (up to six minutes)
+  for the doorbell to wake; `opening` and `last_open` report it.
+- The picture is taken from the daemon only while a video session is up (it
+  serves a placeholder otherwise) and the last real one is kept, with its time
+  in `X-Image-At`.
+- Live video goes through go2rtc like the Hikvision: give it a stream pointing
+  at the add-on's RTSP (`rtsp://<user>:<pass>@<haos>:8556/wibox`) and set
+  `STREAM` to its name.
+- Capabilities: `open`, `wake`, `video`, `listen`. No ring, talk, cards or log.
 
 With a doorbell configured, the door is opened on the device itself
 (`PUT /ISAPI/AccessControl/RemoteControl/door/1`), which owns the unlock window.
