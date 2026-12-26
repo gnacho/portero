@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Managed device tokens: admins create, rename, rescope, expire and revoke
+  bearer tokens through `/api/tokens`, stored hashed in `TOKENS_FILE`. A token
+  can be limited to the `open` scope (see the door and open it), and
+  `/api/capabilities` now reports the caller's `scope`. Env tokens and basic
+  auth are unchanged. (#95)
+
 ## [0.1.1] - 2026-12-23
 
 ### Security

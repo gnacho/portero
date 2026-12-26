@@ -12,6 +12,9 @@ EnvironmentFile=/etc/portero/portero.conf
 ExecStart=/usr/local/bin/portero
 Restart=on-failure
 RestartSec=3
+# Managed tokens (TOKENS_FILE defaults to $STATE_DIRECTORY/tokens.json).
+StateDirectory=portero
+StateDirectoryMode=0700
 
 NoNewPrivileges=yes
 ProtectSystem=strict

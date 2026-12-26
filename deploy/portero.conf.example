@@ -19,6 +19,9 @@ AUTH_PASS=
 # LAN-only deployment: then the connection address is used and no header is
 # trusted.
 TRUSTED_PROXIES=192.0.2.10,127.0.0.1
+# Tokens managed through /api/tokens. Defaults to tokens.json in the systemd
+# StateDirectory (/var/lib/portero); set it only to keep them elsewhere.
+#TOKENS_FILE=/var/lib/portero/tokens.json
 ENTITY_CAMERA=camera.doorbell
 ENTITY_CALL_STATE=sensor.videoportero_call_state_2
 ENTITY_RELAY=switch.videoportero_door_1_relay

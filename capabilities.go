@@ -28,9 +28,31 @@ type capabilities struct {
 	Capabilities []string `json:"capabilities"`
 	// Admin tells the app this token may manage people, cards and motion.
 	Admin bool `json:"admin"`
+	// Scope is what the token may do: "full", or "open" for a token that
+	// only sees the door and opens it. Capabilities are already filtered by it.
+	Scope string `json:"scope"`
 }
 
-func (a *app) capabilities(admin bool) capabilities {
+// openScopeCaps is what survives for a token limited to opening the door:
+// it sees the state and events, so it hears the ring and the door state.
+var openScopeCaps = map[string]bool{capRing: true, capOpen: true, capDoorState: true, capWake: true}
+
+func (a *app) capabilities(admin bool, scope string) capabilities {
+	out := a.doorCapabilities(admin)
+	out.Scope = scope
+	if scope == scopeOpen {
+		kept := out.Capabilities[:0]
+		for _, c := range out.Capabilities {
+			if openScopeCaps[c] {
+				kept = append(kept, c)
+			}
+		}
+		out.Capabilities = kept
+	}
+	return out
+}
+
+func (a *app) doorCapabilities(admin bool) capabilities {
 	out := capabilities{Type: "home_assistant", Capabilities: []string{capRing}, Admin: admin}
 	add := func(ok bool, names ...string) {
 		if ok {
@@ -60,5 +82,5 @@ func (a *app) capabilities(admin bool) capabilities {
 }
 
 func (a *app) handleCapabilities(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, a.capabilities(a.isAdmin(r)))
+	writeJSON(w, http.StatusOK, a.capabilities(a.isAdmin(r), scopeOf(r)))
 }
