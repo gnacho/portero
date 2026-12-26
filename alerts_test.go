@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,9 +66,10 @@ func TestAlertHubForwardsEventsFromTheDoorbell(t *testing.T) {
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	})
-	defer dev.Close()
+	t.Cleanup(dev.Close)
 
 	hub := newAlertHub(slog.New(slog.NewTextHandler(io.Discard, nil)), newDoorbellClient(dev.URL, "admin", "secret"))
+	t.Cleanup(hub.close)
 	ch, cancel := hub.subscribe()
 	defer cancel()
 
@@ -88,4 +90,73 @@ func TestAlertEndpointNeedsADoorbell(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
+}
+
+// singleSessionDoorbell behaves like the DS-KV6113: one alertStream at a time,
+// any other gets 500 deviceError. Every accepted stream sends one live event.
+func singleSessionDoorbell(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	live := `{"eventType":"AccessControllerEvent","eventState":"active","dateTime":"2026-12-24T00:10:01+01:00","AccessControllerEvent":{"deviceName":"temiscira","majorEventType":5,"subEventType":92,"serialNo":175400,"currentEvent":true}}`
+	var active, opened atomic.Int32
+	dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ISAPI/Event/notification/alertStream" {
+			http.NotFound(w, r)
+			return
+		}
+		if !active.CompareAndSwap(0, 1) {
+			http.Error(w, "<statusString>Device Error</statusString>", http.StatusInternalServerError)
+			return
+		}
+		defer active.Store(0)
+		opened.Add(1)
+		w.Header().Set("Content-Type", "multipart/form-data; boundary=MIME_boundary")
+		fmt.Fprint(w, alertFrames([]string{live}))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	t.Cleanup(dev.Close)
+	return dev, &opened
+}
+
+func waitAlert(t *testing.T, ch <-chan doorbellAlert, within time.Duration) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(within):
+		t.Fatal("no event arrived from the alert stream")
+	}
+}
+
+func TestAlertHubKeepsOneStreamAcrossQuickReconnects(t *testing.T) {
+	dev, opened := singleSessionDoorbell(t)
+	hub := newAlertHub(slog.New(slog.NewTextHandler(io.Discard, nil)), newDoorbellClient(dev.URL, "admin", "secret"))
+	t.Cleanup(hub.close)
+	ch, cancel := hub.subscribe()
+	waitAlert(t, ch, 3*time.Second)
+	// A phone opening and closing the call screen: the stream must survive.
+	for range 5 {
+		cancel()
+		_, cancel = hub.subscribe()
+	}
+	defer cancel()
+	// Long enough for a reader that did restart to get past the station's
+	// 500 and the first backoff and open a second stream.
+	time.Sleep(3500 * time.Millisecond)
+	if n := opened.Load(); n != 1 {
+		t.Fatalf("opened %d streams, want 1: quick reconnects must reuse the stream", n)
+	}
+}
+
+func TestAlertHubResubscribeRightAfterStopStillGetsAStream(t *testing.T) {
+	dev, _ := singleSessionDoorbell(t)
+	hub := newAlertHub(slog.New(slog.NewTextHandler(io.Discard, nil)), newDoorbellClient(dev.URL, "admin", "secret"))
+	t.Cleanup(hub.close)
+	hub.linger = 0
+	ch, cancel := hub.subscribe()
+	waitAlert(t, ch, 3*time.Second)
+	cancel()
+	// Straight back in, while the old reader may still be closing.
+	ch, cancel = hub.subscribe()
+	defer cancel()
+	waitAlert(t, ch, 8*time.Second)
 }
