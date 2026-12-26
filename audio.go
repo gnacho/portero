@@ -194,7 +194,7 @@ type serverInfo struct {
 // handleInfo answers even when the station does not: the model and firmware
 // are then left out, the backend version is still useful.
 func (a *app) handleInfo(w http.ResponseWriter, r *http.Request) {
-	info := serverInfo{Version: version, Type: a.capabilities(false).Type}
+	info := serverInfo{Version: version, Type: a.doorCapabilities(false).Type}
 	if a.bell != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()

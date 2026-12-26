@@ -33,7 +33,8 @@ unnecessary, and publishing HA itself is not an option.
 ## What it does not do
 
 - No recording, no snapshots archive, no motion notifications.
-- No multi-user management: one token per device, no roles.
+- No user accounts: tokens per device with a `full` or `open` scope, no roles
+  beyond admin.
 - No cloud dependency of any kind.
 
 ## API
@@ -42,7 +43,7 @@ unnecessary, and publishing HA itself is not an option.
 |---|---|---|---|
 | GET | `/healthz` | none | liveness |
 | GET | `/api/state` | basic or bearer | current call, camera and relay state |
-| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision`, `home_assistant` or `fermax_wibox`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `audio`, `cards`, `wake`) and whether the token is `admin` |
+| GET | `/api/capabilities` | basic or bearer | door `type` (`hikvision`, `home_assistant` or `fermax_wibox`), what it can do (`ring`, `open`, `door_state`, `keep_open`, `video`, `listen`, `talk`, `answer`, `history`, `motion`, `audio`, `cards`, `wake`) filtered by the caller's `scope` (`full` or `open`), and whether the token is `admin` |
 | GET | `/api/events` | basic or bearer | SSE stream of state changes |
 | GET | `/api/alerts` | basic or bearer | SSE stream of live doorbell events (door, card, motion, videoloss) |
 | GET | `/api/history?limit=20&major=0` | basic or bearer | doorbell access log, newest first (limit 1-100, major 0 = all) |
@@ -58,6 +59,10 @@ unnecessary, and publishing HA itself is not an option.
 | POST | `/api/users/{id}/cards` | basic or admin bearer | bind a card `{cardNo}` |
 | DELETE | `/api/cards/{cardNo}` | basic or admin bearer | revoke a card |
 | POST | `/api/cards/capture` | basic or admin bearer | wait (about 10 s) for a card at the station reader and return its number; 408 if none |
+| GET | `/api/tokens` | basic or admin bearer | `{store, tokens: [...]}`: managed tokens and the env tokens (read-only), never a secret |
+| POST | `/api/tokens` | basic or admin bearer | create `{name, scope?, expires_at?}` (scope `full` by default, `expires_at` RFC 3339); `201` with the `token`, shown only this once |
+| PATCH | `/api/tokens/{id}` | basic or admin bearer | change any of `name`, `scope`, `expires_at` (`null` = never expires) |
+| DELETE | `/api/tokens/{id}` | basic or admin bearer | revoke; the next request with it gets `401` |
 | POST | `/api/talk` | basic or bearer | µ-law audio to the doorbell |
 | POST | `/api/webrtc` | basic or bearer | WHEP proxy to go2rtc |
 | GET | `/api/snapshot.jpg` | basic or bearer | still frame |
@@ -98,7 +103,8 @@ Environment based. See `deploy/portero.conf.example`.
 | `DOORBELL_URL` | empty | doorbell base URL; enables ISAPI call state, audio, answering and door opening |
 | `DOORBELL_USER` / `DOORBELL_PASS` | empty | ISAPI credentials |
 | `DEVICE_TOKENS` | empty | comma-separated bearer tokens |
-| `ADMIN_TOKENS` | empty | bearer tokens that can also manage people and cards; a device token cannot |
+| `ADMIN_TOKENS` | empty | bearer tokens that can also manage people, cards and tokens; a device token cannot |
+| `TOKENS_FILE` | `$STATE_DIRECTORY/tokens.json` | where the tokens managed through `/api/tokens` live; without it and without a systemd state directory none can be created |
 | `AUTH_USER` / `AUTH_PASS` | empty | HTTP basic auth, required unless `LISTEN` is loopback |
 | `TRUSTED_PROXIES` | empty | addresses or CIDRs whose `X-Forwarded-For` is believed |
 | `DEVICES` | the doorbell only | JSON list of `{"id","name","kind","camera","stream"}`; `kind` is `doorbell` or `camera` |
@@ -110,6 +116,28 @@ Environment based. See `deploy/portero.conf.example`.
 | `WIBOX_TOKEN` / `WIBOX_TOKEN_FILE` | required with `WIBOX_URL` | wibox-daemon `api_token`; it never leaves this server |
 | `WIBOX_DEVICE` | the daemon's own | Wi-Box device id, when the daemon knows more than one |
 | `WIBOX_SNAPSHOT_FILE` | empty | where to keep the last real picture across restarts |
+
+### Managed tokens
+
+Admins create, rename, rescope, expire and revoke bearer tokens through
+`/api/tokens` without touching the config or restarting. They live in
+`TOKENS_FILE` (by default `tokens.json` in the systemd `StateDirectory`),
+written atomically with mode 0600. Only the sha256 of each token is stored; the
+token itself is returned once, by `POST`. `DEVICE_TOKENS` and `ADMIN_TOKENS`
+keep working as before and are listed read-only. A managed token is never admin.
+
+A token has one of two scopes:
+
+- `full`: everything a device token can do.
+- `open`: state, capabilities, events, devices, snapshots, `/api/info` and the
+  `open` action (`open_when_awake` on a Wi-Box door). Live video, listening,
+  talking, history, alerts, answering, door modes and settings answer `403`
+  with `code: "scope"`, and `/api/capabilities` only lists `ring`, `open`,
+  `door_state` and `wake`.
+
+Expired and revoked tokens get `401` and count as failed logins. The last use
+and client address of each token are kept in memory and written at most once a
+minute and on shutdown.
 
 ### Fermax Wi-Box door
 
@@ -194,7 +222,8 @@ go test ./...
 
 `deploy/portero.service` is a hardened systemd unit. Copy the binary to
 `/usr/local/bin/portero`, the config to `/etc/portero/portero.conf` (mode 0640)
-and the unit to `/etc/systemd/system/`.
+and the unit to `/etc/systemd/system/`. The unit's `StateDirectory=portero`
+gives managed tokens a home in `/var/lib/portero`.
 
 ## Android app
 

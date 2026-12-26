@@ -78,6 +78,8 @@ type config struct {
 	wiboxToken    string
 	wiboxDevice   string
 	wiboxSnapFile string
+	// tokensFile keeps the tokens managed through /api/tokens.
+	tokensFile string
 }
 
 func env(key, fallback string) string {
@@ -122,6 +124,7 @@ func loadConfig() (config, error) {
 		wiboxToken:    os.Getenv("WIBOX_TOKEN"),
 		wiboxDevice:   os.Getenv("WIBOX_DEVICE"),
 		wiboxSnapFile: os.Getenv("WIBOX_SNAPSHOT_FILE"),
+		tokensFile:    tokensPath(),
 		openPulse:     700 * time.Millisecond,
 		pollTimout:    8 * time.Second,
 	}
@@ -194,6 +197,7 @@ type app struct {
 	wibox   *wiboxClient
 	alerts  *alertHub
 	guard   *authGuard
+	tokens  *tokenStore
 	devices []Device
 	streams map[string]bool
 
@@ -375,6 +379,14 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		log.Info("call status from Home Assistant", "entity", cfg.callState)
 	}
 
+	a.tokens, err = newTokenStore(cfg.tokensFile, log)
+	if err != nil {
+		return nil, err
+	}
+	if a.tokens.enabled() {
+		log.Info("managed tokens", "file", cfg.tokensFile, "count", len(a.tokens.list()))
+	}
+
 	a.guard = newAuthGuard(log, cfg.proxies, cfg.authLimit, cfg.authWindow, cfg.authBlock)
 	if len(cfg.proxies) > 0 {
 		log.Info("trusting forwarded client addresses", "proxies", len(cfg.proxies))
@@ -395,30 +407,37 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	// Routes left unwrapped are open to every scope; fullScope keeps the rest
+	// from tokens that may only open the door.
+	full := a.fullScopeFunc
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/capabilities", a.handleCapabilities)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
-	mux.HandleFunc("GET /api/alerts", a.handleAlerts)
-	mux.HandleFunc("GET /api/history", a.handleHistory)
+	mux.HandleFunc("GET /api/alerts", full(a.handleAlerts))
+	mux.HandleFunc("GET /api/history", full(a.handleHistory))
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
 	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
 	mux.HandleFunc("POST /api/action", a.handleAction)
-	mux.HandleFunc("GET /api/motion", a.handleMotion)
-	mux.HandleFunc("PUT /api/motion", a.adminOnly(a.handleSetMotion))
-	mux.HandleFunc("GET /api/audio", a.handleAudio)
-	mux.HandleFunc("PUT /api/audio", a.adminOnly(a.handleSetAudio))
+	mux.HandleFunc("GET /api/motion", full(a.handleMotion))
+	mux.HandleFunc("PUT /api/motion", full(a.adminOnly(a.handleSetMotion)))
+	mux.HandleFunc("GET /api/audio", full(a.handleAudio))
+	mux.HandleFunc("PUT /api/audio", full(a.adminOnly(a.handleSetAudio)))
 	mux.HandleFunc("GET /api/info", a.handleInfo)
-	mux.HandleFunc("GET /api/users", a.adminOnly(a.handleListPeople))
-	mux.HandleFunc("POST /api/users", a.adminOnly(a.handleAddPerson))
-	mux.HandleFunc("PUT /api/users/{id}", a.adminOnly(a.handleModifyPerson))
-	mux.HandleFunc("DELETE /api/users/{id}", a.adminOnly(a.handleDeletePerson))
-	mux.HandleFunc("POST /api/users/{id}/cards", a.adminOnly(a.handleAddCard))
-	mux.HandleFunc("DELETE /api/cards/{card}", a.adminOnly(a.handleDeleteCard))
-	mux.HandleFunc("POST /api/cards/capture", a.adminOnly(a.handleCaptureCard))
-	mux.HandleFunc("POST /api/talk", a.handleTalk)
-	mux.Handle("POST /api/webrtc", a.whep)
+	mux.HandleFunc("GET /api/users", full(a.adminOnly(a.handleListPeople)))
+	mux.HandleFunc("POST /api/users", full(a.adminOnly(a.handleAddPerson)))
+	mux.HandleFunc("PUT /api/users/{id}", full(a.adminOnly(a.handleModifyPerson)))
+	mux.HandleFunc("DELETE /api/users/{id}", full(a.adminOnly(a.handleDeletePerson)))
+	mux.HandleFunc("POST /api/users/{id}/cards", full(a.adminOnly(a.handleAddCard)))
+	mux.HandleFunc("DELETE /api/cards/{card}", full(a.adminOnly(a.handleDeleteCard)))
+	mux.HandleFunc("POST /api/cards/capture", full(a.adminOnly(a.handleCaptureCard)))
+	mux.HandleFunc("GET /api/tokens", full(a.adminGate(a.handleListTokens)))
+	mux.HandleFunc("POST /api/tokens", full(a.adminGate(a.handleCreateToken)))
+	mux.HandleFunc("PATCH /api/tokens/{id}", full(a.adminGate(a.handleUpdateToken)))
+	mux.HandleFunc("DELETE /api/tokens/{id}", full(a.adminGate(a.handleRevokeToken)))
+	mux.HandleFunc("POST /api/talk", full(a.handleTalk))
+	mux.Handle("POST /api/webrtc", a.fullScope(a.whep))
 	mux.HandleFunc("GET /api/snapshot.jpg", a.handleSnapshot)
-	mux.HandleFunc("GET /go2rtc/", a.handleMedia)
+	mux.HandleFunc("GET /go2rtc/", full(a.handleMedia))
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			page, err := fs.ReadFile(web, "index.html")
@@ -494,10 +513,10 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 			http.Error(w, "too many failed logins", http.StatusTooManyRequests)
 			return
 		}
-		if a.authorized(r) {
+		if who, ok := a.authenticate(r, client); ok {
 			a.guard.succeed(client)
 			w.Header().Set("Cache-Control", "no-store")
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, withPrincipal(r, who))
 			return
 		}
 		// A request without credentials is not a guess: it is how every
@@ -512,24 +531,45 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 }
 
 func (a *app) authorized(r *http.Request) bool {
+	client := ""
+	if a.guard != nil {
+		client = a.guard.clientIP(r)
+	}
+	_, ok := a.authenticate(r, client)
+	return ok
+}
+
+// authenticate resolves who is calling. Env tokens and basic auth are full,
+// admin tokens and basic auth are admin, managed tokens carry their own scope
+// and are never admin. A revoked or expired managed token is just unknown.
+func (a *app) authenticate(r *http.Request, client string) (principal, bool) {
 	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
 		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
-		for _, list := range [][]string{a.cfg.tokens, a.cfg.adminTokens} {
-			for _, want := range list {
-				if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
-					return true
-				}
+		for _, want := range a.cfg.adminTokens {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+				return principal{scope: scopeFull, admin: true}, true
 			}
 		}
-		return false
+		for _, want := range a.cfg.tokens {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+				return principal{scope: scopeFull}, true
+			}
+		}
+		if t, ok := a.tokens.lookup(token, client); ok {
+			return principal{scope: t.Scope, tokenID: t.ID}, true
+		}
+		return principal{}, false
 	}
 	user, pass, ok := r.BasicAuth()
 	if !ok {
-		return false
+		return principal{}, false
 	}
 	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(a.cfg.authUser)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.authPass)) == 1
-	return userOK && passOK
+	if userOK && passOK {
+		return principal{scope: scopeFull, admin: true}, true
+	}
+	return principal{}, false
 }
 
 type haState struct {
@@ -1227,6 +1267,10 @@ func (a *app) handleAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
 		return
 	}
+	if scopeOf(r) == scopeOpen && body.Action != "open" && body.Action != "open_when_awake" {
+		writeScopeDenied(w)
+		return
+	}
 	if a.wibox != nil {
 		a.handleWiboxAction(w, r, body.Action)
 		return
@@ -1467,6 +1511,8 @@ func main() {
 		}()
 	}
 
+	go a.tokens.flushLoop(ctx, tokenFlushEvery)
+
 	go func() {
 		log.Info("listening", "addr", cfg.listen, "stream", cfg.stream, "version", version)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -1485,5 +1531,8 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "err", err)
+	}
+	if err := a.tokens.flush(); err != nil {
+		log.Error("tokens flush", "err", err)
 	}
 }
