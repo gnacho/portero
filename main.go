@@ -1450,6 +1450,11 @@ func main() {
 	}()
 
 	<-ctx.Done()
+	// Let the station go first: it takes one alertStream at a time, and the
+	// next process would get 500 until it notices this one is gone (#89).
+	if a.alerts != nil {
+		a.alerts.close()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
