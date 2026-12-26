@@ -30,6 +30,7 @@ type fakeWibox struct {
 	cloudOK    bool
 	openStatus int
 	openGate   chan struct{}
+	openDelay  time.Duration
 	requests   []string
 	tokensSeen []string
 }
@@ -41,7 +42,7 @@ func newFakeWibox(t *testing.T) *fakeWibox {
 		f.mu.Lock()
 		f.requests = append(f.requests, r.URL.Path+"?"+r.URL.RawQuery)
 		f.tokensSeen = append(f.tokensSeen, r.Header.Get("Authorization"))
-		online, live, cloudOK, openStatus, gate := f.online, f.live, f.cloudOK, f.openStatus, f.openGate
+		online, live, cloudOK, openStatus, gate, delay := f.online, f.live, f.cloudOK, f.openStatus, f.openGate, f.openDelay
 		f.mu.Unlock()
 		if r.Header.Get("Authorization") != "Bearer "+wiboxTestToken {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -67,6 +68,7 @@ func newFakeWibox(t *testing.T) *fakeWibox {
 			if gate != nil && r.URL.Query().Get("wait") != "0" {
 				<-gate
 			}
+			time.Sleep(delay)
 			w.WriteHeader(openStatus)
 			_, _ = w.Write([]byte(`{"ok":false,"error":"x"}`))
 		case "/snapshot.jpg":
@@ -204,6 +206,19 @@ func TestWiboxOpenNow(t *testing.T) {
 		if len(reqs) == 0 || !strings.HasPrefix(reqs[0], "/open?") || !strings.Contains(reqs[0], "wait=0") || !strings.Contains(reqs[0], "device=dev-1") {
 			t.Fatalf("daemon saw %v", reqs)
 		}
+	}
+}
+
+// The daemon may try the video session first and then the remote path: 28 s
+// on the real doorbell (#97). The short status client must not cut it.
+func TestWiboxOpenNowOutlivesTheShortClient(t *testing.T) {
+	f := newFakeWibox(t)
+	f.set(func(f *fakeWibox) { f.openDelay = 300 * time.Millisecond })
+	a := wiboxApp(t, f, wiboxTestToken, "")
+	a.wibox.client.Timeout = 50 * time.Millisecond
+	rec := call(a, http.MethodPost, "/api/action", "tok-a", `{"action":"open"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s, se esperaba 200", rec.Code, rec.Body.String())
 	}
 }
 
