@@ -197,6 +197,12 @@ type app struct {
 	devices []Device
 	streams map[string]bool
 
+	// closing is closed when the server starts shutting down, so the
+	// long-lived responses (SSE, video) end at once instead of holding up
+	// srv.Shutdown until its deadline (#93).
+	closing   chan struct{}
+	closeOnce sync.Once
+
 	errMu      sync.Mutex
 	lastErrors string
 	hub        *stateHub
@@ -271,9 +277,10 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 		TLSHandshakeTimeout: 5 * time.Second,
 	}
 	a := &app{
-		cfg:    cfg,
-		log:    log,
-		client: &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		cfg:     cfg,
+		log:     log,
+		client:  &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		closing: make(chan struct{}),
 	}
 
 	whepTarget, err := url.Parse(cfg.go2rtcURL + "/api/webrtc")
@@ -854,7 +861,21 @@ func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.URL.RawQuery = out.Encode()
-	a.media.ServeHTTP(w, r)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-a.closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	a.media.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// beginShutdown ends the long-lived responses. Safe to call more than once.
+func (a *app) beginShutdown() {
+	a.closeOnce.Do(func() { close(a.closing) })
 }
 
 // summariseErrors replaces each raw failure with the sentence for its cause,
@@ -1106,6 +1127,8 @@ func (a *app) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-a.closing:
+			return
 		case alert := <-alerts:
 			payload, err := json.Marshal(alert)
 			if err != nil {
@@ -1145,6 +1168,8 @@ func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-a.closing:
 			return
 		case state := <-events:
 			payload, err := json.Marshal(state)
@@ -1429,6 +1454,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
+	srv.RegisterOnShutdown(a.beginShutdown)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
