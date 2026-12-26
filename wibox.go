@@ -223,7 +223,9 @@ func (w *wiboxClient) snapshotState(st wiboxDaemonStatus) *wiboxState {
 func (w *wiboxClient) openNow(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	err := w.open(ctx, w.client, url.Values{"wait": {"0"}})
+	// The long client: the daemon may try the video session and then the
+	// remote path, 28 s measured on the real doorbell (#97). ctx bounds it.
+	err := w.open(ctx, w.long, url.Values{"wait": {"0"}})
 	w.forgetStatus()
 	return err
 }
