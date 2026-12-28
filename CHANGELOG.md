@@ -21,6 +21,14 @@ All notable changes to this project are documented here. The format follows
   no comment at all. Twenty seconds on two streams meant a packet every ten
   seconds, which kept a phone's radio awake on mobile data all day. (#100)
 
+### Added
+
+- `/api/stream` sends call state changes (`event: state`) and doorbell alerts
+  (`event: alert`) in a single event stream, so a phone needs one connection
+  and one keepalive instead of two. Alert events obey the same rule as
+  `/api/alerts`: full-scope tokens only. `/api/events` and `/api/alerts` are
+  unchanged for phones that predate it. (#102)
+
 ## [0.1.1] - 2026-12-23
 
 ### Security
