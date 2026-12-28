@@ -414,6 +414,7 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /api/capabilities", a.handleCapabilities)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("GET /api/alerts", full(a.handleAlerts))
+	mux.HandleFunc("GET /api/stream", a.handleStream)
 	mux.HandleFunc("GET /api/history", full(a.handleHistory))
 	mux.HandleFunc("GET /api/devices", a.handleDevices)
 	mux.HandleFunc("GET /api/devices/{id}/snapshot.jpg", a.handleDeviceSnapshot)
@@ -1240,6 +1241,75 @@ func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "data: %s\n\n", payload)
 			flusher.Flush()
 			resetKeepalive(keepalive)
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+			keepalive.Reset(sseKeepalive)
+		}
+	}
+}
+
+// handleStream carries in one response the two streams a phone listens to:
+// call state changes (event: state) and doorbell alerts (event: alert). Two
+// streams over one HTTP/2 connection still subscribe twice and wake the
+// radio twice for every keepalive; one stream costs half (#102). /api/events
+// and /api/alerts stay for phones that predate it.
+func (a *app) handleStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	a.log.Info("stream subscriber connected", "remote", r.RemoteAddr)
+	events, cancelEvents := a.hub.subscribe()
+	defer func() {
+		cancelEvents()
+		a.log.Info("stream subscriber gone", "remote", r.RemoteAddr)
+	}()
+
+	// Alerts follow the same rule as /api/alerts: full-scope callers only. A
+	// token that may only open the door still gets the call state it rings on.
+	// A nil channel in the select below is never ready, which is what keeps a
+	// stream without alerts from spinning.
+	var alerts <-chan doorbellAlert
+	if a.alerts != nil && scopeOf(r) != scopeOpen {
+		ch, cancelAlerts := a.alerts.subscribe()
+		defer cancelAlerts()
+		alerts = ch
+	}
+
+	write := func(event string, payload any) bool {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return false
+		}
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data)
+		flusher.Flush()
+		return true
+	}
+
+	keepalive := time.NewTimer(sseKeepalive)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-a.closing:
+			return
+		case state := <-events:
+			if write("state", state) {
+				resetKeepalive(keepalive)
+			}
+		case alert := <-alerts:
+			if write("alert", alert) {
+				resetKeepalive(keepalive)
+			}
 		case <-keepalive.C:
 			fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()

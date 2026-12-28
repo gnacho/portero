@@ -288,6 +288,7 @@ func TestOpenScopeRouteGate(t *testing.T) {
 		{http.MethodGet, "/api/state", "", true},
 		{http.MethodGet, "/api/capabilities", "", true},
 		{http.MethodGet, "/api/events", "", true},
+		{http.MethodGet, "/api/stream", "", true},
 		{http.MethodGet, "/api/devices", "", true},
 		{http.MethodGet, "/api/devices/doorbell/snapshot.jpg", "", true},
 		{http.MethodGet, "/api/snapshot.jpg", "", true},
