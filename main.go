@@ -1134,6 +1134,25 @@ func (a *app) handleHistory(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(hist)
 }
 
+// sseKeepalive is how long a stream stays silent before the server writes a
+// comment. Two streams at twenty seconds meant a packet every ten seconds,
+// which kept the phone's radio awake on mobile data all day (ntfy hit the
+// same wall, binwiederhier/ntfy#1195). A minute still spots a dead connection
+// in time and leaves the radio idle in between.
+var sseKeepalive = time.Minute
+
+// resetKeepalive re-arms the timer so a stream that is already talking sends
+// no comment on top of its own events.
+func resetKeepalive(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(sseKeepalive)
+}
+
 // handleAlerts streams live doorbell events to clients. Unlike /api/events,
 // which carries the call state a client rings on, each message here is a
 // discrete event (door opened, card, motion...) read from alertStream.
@@ -1160,7 +1179,7 @@ func (a *app) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}()
 
-	keepalive := time.NewTicker(20 * time.Second)
+	keepalive := time.NewTimer(sseKeepalive)
 	defer keepalive.Stop()
 
 	for {
@@ -1176,9 +1195,11 @@ func (a *app) handleAlerts(w http.ResponseWriter, r *http.Request) {
 			}
 			fmt.Fprintf(w, "data: %s\n\n", payload)
 			flusher.Flush()
+			resetKeepalive(keepalive)
 		case <-keepalive.C:
 			fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
+			keepalive.Reset(sseKeepalive)
 		}
 	}
 }
@@ -1202,7 +1223,7 @@ func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}()
 
-	keepalive := time.NewTicker(20 * time.Second)
+	keepalive := time.NewTimer(sseKeepalive)
 	defer keepalive.Stop()
 
 	for {
@@ -1218,9 +1239,11 @@ func (a *app) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			fmt.Fprintf(w, "data: %s\n\n", payload)
 			flusher.Flush()
+			resetKeepalive(keepalive)
 		case <-keepalive.C:
 			fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
+			keepalive.Reset(sseKeepalive)
 		}
 	}
 }

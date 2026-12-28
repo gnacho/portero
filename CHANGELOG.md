@@ -14,6 +14,13 @@ All notable changes to this project are documented here. The format follows
   `/api/capabilities` now reports the caller's `scope`. Env tokens and basic
   auth are unchanged. (#95)
 
+### Changed
+
+- The event streams send their keepalive comment every minute instead of every
+  twenty seconds, and restart the timer on every event, so a busy stream sends
+  no comment at all. Twenty seconds on two streams meant a packet every ten
+  seconds, which kept a phone's radio awake on mobile data all day. (#100)
+
 ## [0.1.1] - 2026-12-23
 
 ### Security
