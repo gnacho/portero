@@ -23,6 +23,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A Hikvision station keeps being polled with no client listening, so a ring
+  with a deaf phone is logged as `ring with no listener` (WARN) instead of
+  leaving no trace; `/api/state` reports `listeners` and `last_listener_at` for
+  monitors. (#99)
 - `/api/stream` sends call state changes (`event: state`) and doorbell alerts
   (`event: alert`) in a single event stream, so a phone needs one connection
   and one keepalive instead of two. Alert events obey the same rule as

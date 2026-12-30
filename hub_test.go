@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,5 +76,71 @@ func TestHubBroadcastsTheTokenGoingBad(t *testing.T) {
 		case <-timeout:
 			t.Fatal("ha_auth never reached the client: it is not part of the change check")
 		}
+	}
+}
+
+// safeBuffer collects logs written from the poller goroutine.
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// With nobody subscribed a ring still has to leave a trace: the poller keeps
+// going and the ring is logged as heard by nobody (#99).
+func TestHubKeepsPollingWithNoListenerAndLogsTheRing(t *testing.T) {
+	var logs safeBuffer
+	var polls atomic.Int64
+	hub := newStateHub(slog.New(slog.NewTextHandler(&logs, nil)), func(context.Context) stateResponse {
+		if polls.Add(1) < 4 {
+			return stateResponse{Call: "idle", Online: true}
+		}
+		return stateResponse{Call: "ringing", Online: true}
+	}, time.Millisecond)
+	hub.keepPolling()
+	defer hub.close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for polls.Load() < 6 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the poller stopped with no listener: %d polls", polls.Load())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "ring with no listener") {
+		t.Fatalf("the ring was not logged with no listener:\n%s", logs.String())
+	}
+}
+
+// A monitor can tell a phone that went deaf: listeners drops to zero and
+// last_listener_at stops moving.
+func TestHubReportsListenersAndWhenTheLastOneLeft(t *testing.T) {
+	hub := quietHub(func(context.Context) stateResponse {
+		return stateResponse{Call: "idle", Online: true}
+	}, time.Millisecond)
+	hub.keepPolling()
+	defer hub.close()
+
+	if n, at := hub.listeners(); n != 0 || !at.IsZero() {
+		t.Fatalf("before any listener: listeners=%d last=%v, want 0 and zero time", n, at)
+	}
+	_, cancel := hub.subscribe()
+	if n, at := hub.listeners(); n != 1 || time.Since(at) > time.Second {
+		t.Fatalf("with a listener: listeners=%d last=%v", n, at)
+	}
+	cancel()
+	if n, at := hub.listeners(); n != 0 || time.Since(at) > time.Second {
+		t.Fatalf("after the listener left: listeners=%d last=%v, want 0 and just now", n, at)
 	}
 }

@@ -471,3 +471,25 @@ func TestStateErrorsAreSummarisedWithoutChangingOnline(t *testing.T) {
 		}
 	}
 }
+
+// /api/state tells a monitor whether anybody is listening (#99).
+func TestStateReportsListeners(t *testing.T) {
+	a := testApp(t, newFakeHA(t), "")
+	rec := call(a, http.MethodGet, "/api/state", "tok-a", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["listeners"]; !ok {
+		t.Fatalf("state has no listeners field: %s", rec.Body.String())
+	}
+	if got, ok := body["listeners"].(float64); !ok || got != 0 {
+		t.Fatalf("listeners = %v, want 0", body["listeners"])
+	}
+	if _, ok := body["last_listener_at"]; ok {
+		t.Fatalf("last_listener_at should be omitted when nobody ever listened: %s", rec.Body.String())
+	}
+}
