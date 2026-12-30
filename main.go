@@ -393,6 +393,11 @@ func newApp(cfg config, log *slog.Logger) (*app, error) {
 	}
 
 	a.hub = newStateHub(log, a.sharedState, time.Second)
+	if a.bell != nil {
+		// A Hikvision station tells the call state over ISAPI, so polling it is
+		// cheap; a ring nobody listens to still leaves a trace (#99).
+		a.hub.keepPolling()
+	}
 	return a, nil
 }
 
@@ -625,6 +630,10 @@ type stateResponse struct {
 	Door   *doorStatus `json:"door,omitempty"`
 	// Wibox is the sleep and open state of a Fermax Wi-Box door.
 	Wibox *wiboxState `json:"wibox,omitempty"`
+	// Listeners is how many streams are watching and LastListenerAt when one
+	// was last seen, so a monitor can alert when the phone goes deaf (#99).
+	Listeners      int       `json:"listeners"`
+	LastListenerAt time.Time `json:"last_listener_at,omitzero"`
 }
 
 func (a *app) fetchState(ctx context.Context) stateResponse {
@@ -916,7 +925,12 @@ func (a *app) handleMedia(w http.ResponseWriter, r *http.Request) {
 
 // beginShutdown ends the long-lived responses. Safe to call more than once.
 func (a *app) beginShutdown() {
-	a.closeOnce.Do(func() { close(a.closing) })
+	a.closeOnce.Do(func() {
+		close(a.closing)
+		if a.hub != nil {
+			a.hub.close()
+		}
+	})
 }
 
 // summariseErrors replaces each raw failure with the sentence for its cause,
@@ -992,7 +1006,11 @@ func (a *app) sharedState(ctx context.Context) stateResponse {
 }
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, a.sharedState(r.Context()))
+	state := a.sharedState(r.Context())
+	if a.hub != nil {
+		state.Listeners, state.LastListenerAt = a.hub.listeners()
+	}
+	writeJSON(w, http.StatusOK, state)
 }
 
 func (a *app) handleDevices(w http.ResponseWriter, r *http.Request) {
