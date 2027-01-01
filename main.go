@@ -1346,6 +1346,12 @@ func (a *app) handleTalk(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.talkMax)
 	defer cancel()
+	// The context does not interrupt a read of the body, so a client that stops
+	// sending needs the deadline on the connection too.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(a.cfg.talkMax)); err != nil &&
+		!errors.Is(err, http.ErrNotSupported) {
+		a.log.Warn("talk read deadline", "err", err)
+	}
 
 	limit := int64(a.cfg.talkMax.Seconds()) * talkBytesPerSecond
 	if err := a.bell.talk(ctx, io.LimitReader(r.Body, limit)); err != nil {

@@ -349,3 +349,34 @@ func TestHandleTalkAnswersConflictWhenTheChannelIsBusy(t *testing.T) {
 		t.Errorf("status = %d, want 200 once the channel is free: %s", code, body)
 	}
 }
+
+// A client that goes quiet with the request open gives the channel back when
+// the talk time ends.
+func TestTalkReleasesTheChannelWhenTheClientGoesQuiet(t *testing.T) {
+	dev := startFakeTalkDevice(t, true)
+	a, err := newApp(config{
+		listen: "127.0.0.1:0", go2rtcURL: "http://127.0.0.1:1984", stream: "s1",
+		doorURL: "http://" + dev.addr, doorUser: "admin", doorPass: "secret",
+		talkMax: 300 * time.Millisecond, pollTimout: 2 * time.Second,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.handler())
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "POST /api/talk HTTP/1.1\r\nHost: door\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !slices.Contains(dev.channelCalls(), "close") {
+		if time.Now().After(deadline) {
+			t.Fatalf("channel still held, calls = %v", dev.channelCalls())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
