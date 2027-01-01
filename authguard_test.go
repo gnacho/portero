@@ -80,12 +80,12 @@ func TestAuthGuardBlocksAfterTheLimit(t *testing.T) {
 	g.nowFn = func() time.Time { return now }
 
 	for i := 0; i < 2; i++ {
-		g.fail("203.0.113.9", "/api/state")
+		g.fail("203.0.113.9", "/api/state", true)
 		if blocked, _ := g.blocked("203.0.113.9"); blocked {
 			t.Fatalf("blocked after %d failures, limit is 3", i+1)
 		}
 	}
-	g.fail("203.0.113.9", "/api/state")
+	g.fail("203.0.113.9", "/api/state", true)
 	blocked, left := g.blocked("203.0.113.9")
 	if !blocked {
 		t.Fatal("not blocked after reaching the limit")
@@ -113,17 +113,17 @@ func TestAuthGuardForgetsOldFailuresAndSuccesses(t *testing.T) {
 	// Spread over more than the window: a wrong password now and then is a
 	// person, not an attack.
 	for i := 0; i < 5; i++ {
-		g.fail("203.0.113.9", "/api/state")
+		g.fail("203.0.113.9", "/api/state", true)
 		now = now.Add(2 * time.Minute)
 		if blocked, _ := g.blocked("203.0.113.9"); blocked {
 			t.Fatalf("blocked by failures %v apart, window is 1m", 2*time.Minute)
 		}
 	}
 
-	g.fail("203.0.113.9", "/api/state")
-	g.fail("203.0.113.9", "/api/state")
-	g.succeed("203.0.113.9")
-	g.fail("203.0.113.9", "/api/state")
+	g.fail("203.0.113.9", "/api/state", true)
+	g.fail("203.0.113.9", "/api/state", true)
+	g.succeed("203.0.113.9", true)
+	g.fail("203.0.113.9", "/api/state", true)
 	if blocked, _ := g.blocked("203.0.113.9"); blocked {
 		t.Error("a successful login did not clear the earlier failures")
 	}
@@ -140,14 +140,14 @@ func TestAuthGuardLogsAreRateLimited(t *testing.T) {
 	g.nowFn = func() time.Time { return now }
 
 	for i := 0; i < 40; i++ {
-		g.fail("203.0.113.9", "/api/state")
+		g.fail("203.0.113.9", "/api/state", true)
 	}
 	if lines := strings.Count(sink.String(), "failed login"); lines != 1 {
 		t.Errorf("40 failures logged %d lines, want 1", lines)
 	}
 
 	now = now.Add(2 * time.Minute)
-	g.fail("203.0.113.9", "/api/state")
+	g.fail("203.0.113.9", "/api/state", true)
 	if lines := strings.Count(sink.String(), "failed login"); lines != 2 {
 		t.Errorf("after the window a failure logged %d lines in total, want 2", lines)
 	}
@@ -249,4 +249,43 @@ func TestWithAuthIgnoresRequestsWithoutCredentials(t *testing.T) {
 	if !strings.Contains(logged.String(), "failed login") {
 		t.Fatalf("wrong credentials were not logged:\n%s", logged.String())
 	}
+}
+
+// A good token forgets refused tokens from its address, never wrong passwords.
+func TestAuthGuardTokenKeepsPasswordFailures(t *testing.T) {
+	g := testGuard(t, "")
+	const ip = "203.0.113.9"
+	for range 5 {
+		g.fail(ip, "/api/state", false)
+		g.fail(ip, "/api/state", false)
+		g.succeed(ip, false)
+	}
+	if blocked, _ := g.blocked(ip); blocked {
+		t.Fatal("blocked by refused tokens a good one had cleared")
+	}
+	for range 3 {
+		g.fail(ip, "/", true)
+		g.succeed(ip, false)
+	}
+	if blocked, _ := g.blocked(ip); !blocked {
+		t.Fatal("a good token cleared the wrong passwords")
+	}
+}
+
+func TestPasswordFailuresAddUpBetweenTokenRequests(t *testing.T) {
+	a, _ := tokenApp(t)
+	a.guard = newAuthGuard(a.log, nil, 10, time.Minute, time.Minute)
+	v := createToken(t, a, `{"name":"Phone","scope":"open"}`)
+	h := a.handler()
+	for range 100 {
+		r := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+		r.SetBasicAuth("admin", "wrong")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code == http.StatusTooManyRequests {
+			return
+		}
+		call(a, http.MethodGet, "/api/capabilities", v.Token, "")
+	}
+	t.Fatal("never blocked")
 }
