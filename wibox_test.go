@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -340,5 +344,49 @@ func TestWiboxConfig(t *testing.T) {
 	}
 	if cfg.wiboxToken != wiboxTestToken || cfg.wiboxURL != "http://wibox:8087" {
 		t.Fatalf("config: url %q, token read %v", cfg.wiboxURL, cfg.wiboxToken == wiboxTestToken)
+	}
+}
+
+// The daemon drops the connection after taking the open: the request must fail,
+// not be sent again.
+func TestWiboxOpenIsSentOnce(t *testing.T) {
+	var opens atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				for {
+					req, err := http.ReadRequest(reader)
+					if err != nil {
+						return
+					}
+					if req.URL.Path == "/open" && opens.Add(1) == 2 {
+						return
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+				}
+			}()
+		}
+	}()
+	w := newWiboxClient("http://"+ln.Addr().String(), wiboxTestToken, "", "", &http.Transport{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := w.openNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.openNow(context.Background()); err == nil {
+		t.Error("the lost answer was reported as an open")
+	}
+	if n := opens.Load(); n != 2 {
+		t.Errorf("the daemon got %d opens, want 2", n)
 	}
 }
