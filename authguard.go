@@ -26,6 +26,7 @@ type authGuard struct {
 
 type authRecord struct {
 	count      int
+	passwords  int // how many of count were passwords
 	first      time.Time
 	blockedAt  time.Time
 	lastLogged time.Time
@@ -125,8 +126,8 @@ func (g *authGuard) blocked(ip string) (bool, time.Duration) {
 }
 
 // fail records one failed attempt and reports whether the address has just run
-// out of attempts.
-func (g *authGuard) fail(ip, path string) {
+// out of attempts. password is false for a refused token.
+func (g *authGuard) fail(ip, path string, password bool) {
 	g.mu.Lock()
 	now := g.now()
 	rec, ok := g.failures[ip]
@@ -143,6 +144,9 @@ func (g *authGuard) fail(ip, path string) {
 		g.failures[ip] = rec
 	}
 	rec.count++
+	if password {
+		rec.passwords++
+	}
 	justBlocked := rec.count >= g.limit && rec.blockedAt.IsZero()
 	if justBlocked {
 		rec.blockedAt = now
@@ -175,9 +179,16 @@ func (g *authGuard) fail(ip, path string) {
 	g.log.Warn("failed login", attrs...)
 }
 
-func (g *authGuard) succeed(ip string) {
+// succeed forgets the failures of an address. A good token only forgets refused
+// tokens: a phone that works says nothing about who is typing passwords behind
+// the same address.
+func (g *authGuard) succeed(ip string, password bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if rec, ok := g.failures[ip]; ok && !password && rec.passwords > 0 {
+		rec.count = rec.passwords
+		return
+	}
 	delete(g.failures, ip)
 }
 

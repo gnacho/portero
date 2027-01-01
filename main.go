@@ -519,8 +519,9 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 			http.Error(w, "too many failed logins", http.StatusTooManyRequests)
 			return
 		}
+		_, _, password := r.BasicAuth()
 		if who, ok := a.authenticate(r, client); ok {
-			a.guard.succeed(client)
+			a.guard.succeed(client, password)
 			w.Header().Set("Cache-Control", "no-store")
 			next.ServeHTTP(w, withPrincipal(r, who))
 			return
@@ -529,7 +530,7 @@ func (a *app) withAuth(next http.Handler) http.Handler {
 		// browser starts, waiting for the challenge to learn the realm. Only
 		// credentials that were presented and refused count and get logged.
 		if r.Header.Get("Authorization") != "" {
-			a.guard.fail(client, r.URL.Path)
+			a.guard.fail(client, r.URL.Path, password)
 		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="portero", charset="UTF-8"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
