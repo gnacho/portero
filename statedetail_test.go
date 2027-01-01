@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -79,5 +80,46 @@ func TestStateOmitsDetailWhenTheDoorbellHasNoEndpoints(t *testing.T) {
 	}
 	if len(st.Errors) != 0 {
 		t.Fatalf("errors = %v, want none", st.Errors)
+	}
+}
+
+// A unit that hangs on the detail still rings at once, with the last detail known.
+func TestStateRingsWithoutWaitingForTheDetail(t *testing.T) {
+	var ringing atomic.Bool
+	release := make(chan struct{})
+	dev := fakeDoorbell(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ISAPI/VideoIntercom/callStatus" {
+			status := "idle"
+			if ringing.Load() {
+				status = "ringing"
+			}
+			fmt.Fprintf(w, `{"CallStatus":{"status":%q}}`, status)
+			return
+		}
+		if ringing.Load() {
+			<-release
+			return
+		}
+		if r.URL.Path == "/ISAPI/VideoIntercom/callerInfo" {
+			fmt.Fprint(w, `{"CallerInfo":{"buildingNo":7,"status":"idle"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	defer dev.Close()
+	defer close(release)
+	a := detailApp(dev.URL)
+	a.cfg.pollTimout = 5 * time.Second
+	if st := a.fetchState(context.Background()); st.Caller == nil {
+		t.Fatal("caller missing")
+	}
+	ringing.Store(true)
+	start := time.Now()
+	st := a.fetchState(context.Background())
+	if took := time.Since(start); st.Call != "ringing" || took > 2*time.Second {
+		t.Fatalf("call = %q after %v", st.Call, took)
+	}
+	if st.Caller == nil || st.Caller.Building != 7 {
+		t.Fatalf("caller = %+v, want the last one known", st.Caller)
 	}
 }

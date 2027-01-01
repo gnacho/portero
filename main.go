@@ -210,6 +210,7 @@ type app struct {
 	errMu      sync.Mutex
 	lastErrors string
 	hub        *stateHub
+	detail     bellDetail
 	haAuth     haAuthState
 
 	// stateMu serialises polls and guards the last result, so concurrent
@@ -614,6 +615,58 @@ func (a *app) haGet(ctx context.Context, entity string) (haState, error) {
 	return out, err
 }
 
+// detailGrace is how long a poll waits for the caller and door detail. They are
+// extras: a unit slow to answer them must not delay the ring.
+const detailGrace = 250 * time.Millisecond
+
+// bellDetail is the last caller and door detail, read at most once at a time.
+type bellDetail struct {
+	mu      sync.Mutex
+	pending chan struct{}
+	caller  *callerInfo
+	door    *doorStatus
+}
+
+// refreshDetail starts a read unless one is still going, and returns a channel
+// that closes when it ends. What fails is left out instead of kept stale.
+func (a *app) refreshDetail(ctx context.Context) <-chan struct{} {
+	d := &a.detail
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending != nil {
+		return d.pending
+	}
+	done := make(chan struct{})
+	d.pending = done
+	go func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.cfg.pollTimout)
+		defer cancel()
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			info, err := a.bell.callerInfo(ctx)
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.caller = nil; err == nil {
+				d.caller = &info
+			}
+		})
+		wg.Go(func() {
+			st, err := a.bell.doorStatus(ctx)
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.door = nil; err == nil {
+				d.door = &st
+			}
+		})
+		wg.Wait()
+		d.mu.Lock()
+		d.pending = nil
+		d.mu.Unlock()
+		close(done)
+	}()
+	return done
+}
+
 type stateResponse struct {
 	Call      string    `json:"call"`
 	Camera    string    `json:"camera"`
@@ -639,10 +692,7 @@ type stateResponse struct {
 func (a *app) fetchState(ctx context.Context) stateResponse {
 	var (
 		wg                  sync.WaitGroup
-		detail              sync.WaitGroup
 		call, camera, relay haState
-		caller              *callerInfo
-		door                *doorStatus
 		errs                = make([]string, 0, 3)
 		refused             int
 		mu                  sync.Mutex
@@ -688,33 +738,11 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 	wg.Add(tasks)
 	// Caller info and door status are extra detail for the page, not one of
 	// the sources online is counted from: they are read alongside the poll,
-	// and a unit that refuses them just leaves the two fields out.
+	// and a unit that refuses them just leaves the two fields out. One that is
+	// slow gets the last known detail.
+	var detail <-chan struct{}
 	if a.bell != nil {
-		detail.Add(2)
-		go func() {
-			defer detail.Done()
-			ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
-			defer cancel()
-			info, err := a.bell.callerInfo(ctx)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			caller = &info
-			mu.Unlock()
-		}()
-		go func() {
-			defer detail.Done()
-			ctx, cancel := context.WithTimeout(ctx, a.cfg.pollTimout)
-			defer cancel()
-			st, err := a.bell.doorStatus(ctx)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			door = &st
-			mu.Unlock()
-		}()
+		detail = a.refreshDetail(ctx)
 	}
 	if a.bell != nil {
 		go func() {
@@ -756,7 +784,17 @@ func (a *app) fetchState(ctx context.Context) stateResponse {
 		camera.State, relay.State = unreachable, unreachable
 	}
 	wg.Wait()
-	detail.Wait()
+	var caller *callerInfo
+	var door *doorStatus
+	if detail != nil {
+		select {
+		case <-detail:
+		case <-time.After(detailGrace):
+		}
+		a.detail.mu.Lock()
+		caller, door = a.detail.caller, a.detail.door
+		a.detail.mu.Unlock()
+	}
 	// The call state is what both clients ring on, so it only ever carries a
 	// call word or a plain "unknown". A refused token is a condition of its own,
 	// reported in ha_auth below; written here it read as an incoming call and the
