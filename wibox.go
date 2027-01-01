@@ -76,7 +76,8 @@ type wiboxState struct {
 type wiboxClient struct {
 	base, token, device string
 	snapFile            string
-	client, long        *http.Client
+	client              *http.Client
+	long                *http.Client // only for /open, which must never be sent twice
 	log                 *slog.Logger
 
 	mu        sync.Mutex
@@ -90,6 +91,19 @@ type wiboxClient struct {
 	ownOpen   *wiboxOpen
 }
 
+// singleUse returns the transport without connection reuse. net/http sends a GET
+// again by itself when a reused connection drops before the answer, and the
+// daemon opens the door on a GET.
+func singleUse(transport http.RoundTripper) http.RoundTripper {
+	t, ok := transport.(*http.Transport)
+	if !ok {
+		return transport
+	}
+	t = t.Clone()
+	t.DisableKeepAlives = true
+	return t
+}
+
 func newWiboxClient(base, token, device, snapFile string, transport http.RoundTripper, log *slog.Logger) *wiboxClient {
 	w := &wiboxClient{
 		base:     base,
@@ -97,7 +111,7 @@ func newWiboxClient(base, token, device, snapFile string, transport http.RoundTr
 		device:   device,
 		snapFile: snapFile,
 		client:   &http.Client{Timeout: 20 * time.Second, Transport: transport},
-		long:     &http.Client{Timeout: wiboxOpenBudget, Transport: transport},
+		long:     &http.Client{Timeout: wiboxOpenBudget, Transport: singleUse(transport)},
 		log:      log,
 	}
 	if snapFile != "" {
